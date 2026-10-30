@@ -46,10 +46,14 @@ def steps(root):
         rep = load(root, f"{side}_timeline")
         if not rep:
             continue
-        print(f"== {side}: step, shape, real, labelled, fwd+bwd s, peak alloc MiB")
-        for s in rep["steps"]:
-            print(f"   {s['step']:3d} {str(s['shape']):11s} {s.get('real_tokens', 0):5d} "
-                  f"{s.get('labelled_tokens', 0):5d} {s['fwd_bwd_s']:7.3f} {s['peak_alloc_mib']:8.1f}")
+        st = rep["steps"]
+        print(f"== {side}: per step")
+        print("   padded_len", [s["shape"][1] for s in st])
+        print("   real", [s.get("real_tokens", 0) for s in st])
+        print("   labelled", [s.get("labelled_tokens", 0) for s in st])
+        print("   fwd_bwd_ms", [round(1000 * s["fwd_bwd_s"]) for s in st])
+        print("   peak_alloc_mib", [round(s["peak_alloc_mib"]) for s in st])
+        print("   alloc_before_mib", [round(s["alloc_before_mib"]) for s in st][:4])
 
 
 def kernels(root):
