@@ -2,8 +2,9 @@
 
 `prepare_model_for_kbit_training` keeps the tied 151,936 x 1536 embedding in fp32 (933 MB); under
 autocast the lm_head matmul casts it to a fresh fp16 copy (467 MB) on every forward and keeps that
-copy alive until backward, i.e. through the peak of the step. We cast it here right before the
-forward matmul and again right before the backward matmul, so no fp16 copy lives across the step.
+copy alive until backward, i.e. through the peak of the step. Fp16LMHead (patches/qwen2.py) casts
+one vocabulary slice (1/8, 58 MB) at a time here, right before its matmul, in forward and again in
+backward, so neither the full fp16 copy nor a copy across the step exists.
 """
 
 import torch

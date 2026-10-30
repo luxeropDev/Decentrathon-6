@@ -16,18 +16,26 @@ nothing here is estimated and presented as measured.
 | E6 | `cast_fp16_kernel` (lm_head weight, not kept across the step) | BLOCK=4096, 4 warps | equal to `.half()` | in production |
 | E7 | metrics from the CE kernel through Soup's no-logits path (first version patched accelerate's `convert_to_fp32`; replaced because accelerate is not in the rules' list) | — | entropy, token counts, rewind counts equal to base; loss 1.6e-6 | in production |
 | E8 | CE gradient written in place over the logits (they are not returned any more) | — | equal to the out-of-place gradient | in production |
+| E9 | NF4 dequant one quantization block per row (absmax once per block, nibbles interleaved in registers) | 64 blocks / program, 4 warps | bitwise equal to bitsandbytes on the T4 (8/8) | in production: 4,264 → 2,055 ms per run |
+| E10 | lm_head in 8 vocabulary slices (fp16 weight slice 58 MB instead of the 467 MB copy) | 8 slices, 16-row aligned | logits equal (CPU); end-to-end step test passed on the T4 | in production: peak 6,821 → 6,421 MiB |
 
-## Measurements
+## Measurements (Kaggle T4, `tools/bench_kernels.py` and `harness/run_task.py`)
 
 | ID | Baseline latency | Optimized latency | Speedup | Memory before → after | Max abs error |
 |---|---|---|---|---|---|
-| E2 | pending T4 | | | | |
-| E3 | pending T4 | | | | |
-| E4 | pending T4 | | | | |
-| E5 | pending T4 | | | | |
-| whole run (`run_task.py`) | pending T4 | | | | |
+| E2 RMSNorm + residual add, fwd+bwd | 2.639 ms | 0.909 ms | x2.90 | 96 → 42 MB | 9.5e-7 |
+| E3 LoRA add + RoPE, fwd+bwd | 2.926 ms | 0.613 ms | x4.77 | 85 → 14 MB | 0.0 |
+| E4 cross-entropy + entropy, fwd+bwd | 129.383 ms | 18.184 ms | x7.12 | 3,564 → 593.5 MB | 1.9e-6 |
+| E9 NF4 dequant 8960 x 1536 | 1.016 ms | 0.222 ms | x4.58 | 78.8 → 26.2 MB | 0.0 |
+| whole run, run 1 (`cbbbb09`, 1 repeat) | 85.09 s, 14,345 MiB | 64.67 s, 6,821 MiB | x1.316 | x2.103 | eval −0.000 % |
+| whole run, run 2 (`2a1414d`, E9) | 76.36 s, 14,345 MiB | 62.77 s, 6,821 MiB | x1.216 | x2.103 | eval −0.001 % |
+| whole run, run 3 (`9e89c05`, E10) | 76.55 s, 14,345 MiB | 62.77 s, 6,421 MiB | x1.220 | x2.234 | eval +0.000 % |
+
+All rows: [docs/RESULTS.md](RESULTS.md).
 
 ## Next experiments (after the first T4 run)
 
-1. Block sizes / warps of the CE kernels (4096/8 vs 2048/4, 8192/8) and RMSNorm (4 vs 8 warps).
-2. Warm-up compile of the kernels in a thread while Soup loads the model (compile time counts).
+Our kernels already run near the T4's memory bandwidth (RMSNorm ~0.14 ms per 44 MB call, cast
+~5 ms per 1.4 GB); what is left of a step is mostly cuBLAS GEMMs, SDPA and the example SwiGLU.
+Remaining ideas, not done: block-size sweeps of the CE kernels; recomputing the MLP gate/up
+projections in backward (−2 GB activations, but ~+20 % step time).

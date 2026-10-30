@@ -56,3 +56,22 @@ connected. No GPU number in this repository is measured.
   created at `4ab605c`). The Kaggle token sees its metadata (HTTP 200) but not its contents
   (`GET /commits/main` -> 403 "Resource not accessible by personal access token"): the token
   lacks the Contents: Read-only permission. **No GPU test or measurement has run yet.**
+
+## 2026-10-30: T4 validation
+
+The Kaggle token got Contents: Read-only for `luxeropDev/Decentrathon-6`; the notebook clones it
+(`main`) and runs everything. Measured results: [RESULTS.md](RESULTS.md).
+
+| Run | Commit | GPU tests | Soup tests | check_rules | Speedup | Memory ratio | Eval loss vs base |
+|---|---|---|---|---|---|---|---|
+| 1 | `cbbbb09` | 28 passed, 1 failed (test criterion) | 79 passed | 10/10 | x1.316 | x2.103 | −0.000 % |
+| 2 | `2a1414d` | 29 passed | 79 passed | 10/10 | x1.216 | x2.103 | −0.001 % |
+| 3 | `9e89c05` | 29 passed, 1 failed (test OOM in the test itself) | 79 passed | 10/10 | x1.220 | x2.234 | +0.000 % |
+
+Fixes made from these runs: the RMSNorm fp16-gradient test criterion (run 1), the benchmark's
+cross-entropy unpacking (run 1), the summary's kernel share counting the example (run 1), the
+lm_head test's batch size (run 3). Optimizations measured: NF4 kernel per block (run 2: NF4 time
+halved), lm_head in slices (run 3: −400 MiB peak).
+
+The Kaggle editor reports "Failed to save draft" throughout (likely the notebook open in a
+second window); the runs themselves were not affected.

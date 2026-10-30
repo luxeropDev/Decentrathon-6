@@ -34,7 +34,7 @@ q += lora; rope(q) fp32; SDPA casts to fp16      q, k = rope(q + lora, k) -> fp1
 h2 = h + o_proj(attn)                            h2, xg, xu = rmsnorm(h + o)              1 kernel
 silu(gate(x)) * up(x)          4 x fp32 [T,8960] swiglu(gate(xg), up(xu)) fp16 (kit example)
 weight NF4 -> fp32 -> fp16      3+ kernels        weight NF4 -> fp16                       1 kernel
-lm_head weight fp16 copy kept to backward        cast before fwd and again before bwd     1 kernel
+lm_head weight fp16 copy (467 MB) kept to bwd    cast in 8 slices of 58 MB, fwd and bwd   1 kernel
 CE on fp32 logits; metrics re-read 3 fp32 copies CE + lse + entropy + argmax, fp16 logits 2 kernels
 ```
 
@@ -48,7 +48,7 @@ CE on fp32 logits; metrics re-read 3 fp32 copies CE + lse + entropy + argmax, fp
 | `ce_fwd_kernel` | [solution/kernels/cross_entropy.py](solution/kernels/cross_entropy.py) | `ForCausalLMLoss` (fp32 upcast + log-softmax), TRL's entropy and accuracy passes and Soup's per-row CE: one online pass over each fp16 row gives loss, log-sum-exp, entropy and argmax |
 | `ce_bwd_kernel` | same | log-softmax/NLL backward and the fp32→fp16 cast: `softmax − onehot` from fp16 logits + saved lse, written in place over the logits |
 | `nf4_dequant_kernel` | [solution/kernels/nf4.py](solution/kernels/nf4.py) | bitsandbytes' double-quant absmax decode + NF4 decode to fp32 + autocast's fp16 cast: one pass to fp16 |
-| `cast_fp16_kernel` | [solution/kernels/cast.py](solution/kernels/cast.py) | autocast's fp16 copy of the fp32 tied embedding for lm_head (recast for backward instead of kept) |
+| `cast_fp16_kernel` | [solution/kernels/cast.py](solution/kernels/cast.py) | autocast's fp16 copy of the fp32 tied embedding for lm_head: cast one 58 MB vocabulary slice at a time, in forward and again in backward, instead of a 467 MB copy kept across the step |
 
 The kit's example SwiGLU kernel still does the MLP activation, now on fp16 tensors; it does not
 count as ours, and our kernels were checked against `check_rules.py`'s similarity test (max 0.48).
@@ -79,38 +79,59 @@ optimizer, schedule, Soup settings and outputs (`rewind.jsonl`, entropy, accurac
 
 `python -m pytest solution -q` (GPU) or `TRITON_INTERPRET=1 python -m pytest solution -q` (CPU):
 
-| Test | Reference | Result so far (CPU interpreter) |
-|---|---|---|
-| RMSNorm fwd/bwd, with/without residual add | Qwen2RMSNorm in fp32 + autograd | fp32 ≤ 2e-6, fp16 ≤ 1 ulp, dx ≤ 1e-4 |
-| RoPE + LoRA add, fwd/bwd, shared and per-row positions | `apply_rotary_pos_emb` + `.half()` | bitwise equal |
-| Cross-entropy, sum/mean reduction, padding, prompt masking, in-place grad | `ForCausalLMLoss`, TRL entropy, `argmax`, Soup row losses | loss ≤ 1e-5 rel., entropy ≤ 1e-4, argmax equal, grad ≤ 2 ulp |
-| NF4 dequant | reference decoding; bitsandbytes `dequantize_4bit` (GPU) | bitwise equal (CPU); GPU: pending T4 |
-| Whole training step through the patched `SFTTrainer.compute_loss`, tiny Qwen2 + LoRA (4-bit on GPU) | original transformers/peft/bnb, fp32 logits as accelerate gives them, TRL formulas, Soup `row_losses` | loss rel. 1.6e-6; entropy, token counts, rewind counts equal; LoRA grads rel. ≤ 1.4e-3 |
-| Soup's 79 regression tests with `apply()` | — | 79 passed (CPU, Python 3.12, pinned stack) |
+Measured on the Kaggle T4 (run 2, commit `2a1414d`: **29 passed, 0 failed**; real shapes
+4 x 512 tokens, hidden 1536, 12/2 heads x 128, vocabulary 151,936):
 
-Real shapes (4 x 512 x 151,936 logits, 12/2 heads x 128, hidden 1536) run in the GPU variant
-of the same tests.
+| Test | Reference | Result on the T4 |
+|---|---|---|
+| RMSNorm fwd/bwd, with/without residual add | Qwen2RMSNorm in fp32 + autograd | fp32 out ≤ 2e-6, fp16 outs ≤ 1 ulp, dx ≤ 1e-4, fp16 dx = round(dx) exactly |
+| RoPE + LoRA add, fwd/bwd, shared and per-row positions | `apply_rotary_pos_emb` + `.half()` | bitwise equal, forward and backward |
+| Cross-entropy at 4 x 512 x 151,936, sum/mean reduction, padding, prompt masking, in-place grad | `ForCausalLMLoss` on fp32 logits, TRL entropy, `argmax`, Soup row losses | loss error 0.0, entropy ≤ 2.9e-6, argmax equal, grad ≤ 2 fp16 ulp |
+| NF4 dequant, 4 real shapes x double quant on/off | bitsandbytes `dequantize_4bit` | **bitwise equal** (8/8) |
+| NF4Linear forward and backward | bitsandbytes `matmul_4bit` path | bitwise equal |
+| Whole training step through the patched `SFTTrainer.compute_loss`, tiny Qwen2 in 4-bit NF4 + LoRA | original transformers/peft/bnb, fp32 logits as accelerate gives them, TRL formulas, Soup `row_losses` | loss 6.918153 vs 6.918151; entropy, accuracy, token and rewind counts equal; LoRA grads rel. ≤ 7.5e-4 |
+| Soup's 79 regression tests with `apply()` | — | **79 passed** |
+
+The same tests run on CPU in the Triton interpreter with small shapes
+(`TRITON_INTERPRET=1 python -m pytest solution -q`).
 
 ## Performance and memory (Kaggle T4)
 
-**Pending: the first measured Run All on a T4.** The numbers come from `runs/result.json` /
-`runs/checks.json` of the notebook below and will be filled in here, unedited.
+Official `harness/run_task.py --repeats 2` (base, solution, solution, base in one Kaggle
+session) and `harness/check_rules.py`, commit `9e89c05`, Tesla T4 (all runs, every kernel's
+time: [docs/RESULTS.md](docs/RESULTS.md)):
 
 | Metric | Base Soup | Optimized | Improvement |
 |---|---|---|---|
-| Training time (`soup train`) | — | — | — |
-| Peak GPU VRAM (nvidia-smi) | — | — | — |
-| Evaluation loss (public rows) | — | — | — |
-| Speedup | | | — |
-| Memory ratio | | | — |
+| Training time (`soup train`, median of 2) | 76.55 s | **62.77 s** | **x1.220** faster |
+| 64 training steps | 54.31 s | 40.48 s | x1.342 |
+| Peak GPU VRAM (nvidia-smi, max of 2) | 14,345 MiB | **6,421 MiB** | **x2.234** less (−7,924 MiB) |
+| Evaluation loss (public rows 40000–40255) | 2.04965 | 2.04965 | +0.000 % |
+| Our kernels' share of training time (check 4) | | 14.7 % | ≥ 5 % required |
+| `check_rules.py` | | **ALL 10 CHECKS PASSED** | |
 
-Expected from the analysis (not measured): activations kept for backward ~9.7 GB → ~3.7 GB,
-and about 3 GB less around the head at the peak.
+Earlier runs, same harness: run 1 (`cbbbb09`, 1 repeat) 85.09 → 64.67 s (x1.316), 14,345 →
+6,821 MiB (x2.103), own kernels 20.1 %; run 2 (`2a1414d`, 2 repeats, faster NF4 kernel) 76.36 →
+62.77 s (x1.216), 6,821 MiB (x2.103), own kernels 14.7 %. All 10 checks passed in every run. Base
+Soup's own wall time varies between Kaggle sessions (85.1 s vs 76.4 s), so compare ratios within
+a run.
+
+Per-kernel benchmark against the PyTorch ops of base Soup (`tools/bench_kernels.py`, T4, real
+shapes, forward + backward):
+
+| | Base ops | Ours | Speedup | Extra memory |
+|---|---|---|---|---|
+| residual add + RMSNorm (+ fp16 copies) | 2.639 ms | 0.909 ms | x2.90 | 96 → 42 MB |
+| LoRA add + RoPE + fp16 cast (q, k) | 2.926 ms | 0.613 ms | x4.77 | 85 → 14 MB |
+| cross-entropy + entropy, 4 x 512 x 151,936 | 129.4 ms | 18.2 ms | x7.12 | 3,564 → 594 MB |
+| NF4 dequant 8960 x 1536 | 1.016 ms | 0.222 ms | x4.58 | 79 → 26 MB |
 
 ## Reproducibility
 
 Kaggle: **Create → New Notebook → File → Import Notebook** → [kaggle_notebook.ipynb](kaggle_notebook.ipynb),
-**Accelerator GPU T4 x2**, **Internet on**, **Run All** (~12 min). Locally on Linux with a CUDA GPU:
+**Accelerator GPU T4 x2**, **Internet on**, **Run All** (~25 min with the jury's two repeats).
+The repository is private: add a Kaggle secret `GITHUB_TOKEN` (or `GITHUB_TOKENS`) with a
+fine-grained token, Contents: Read-only for this repository. Locally on Linux with a CUDA GPU:
 
 ```bash
 pip install "soup-cli[train]==0.77.0" "transformers==5.16.1" "peft==0.20.0" "trl==0.29.1" \
@@ -119,7 +140,7 @@ python task/prepare_data.py
 python -m pytest solution -q
 SOUP_APPLY_SOLUTION=1 python -m pytest tests -q
 python tools/bench_kernels.py          # per-kernel latency / memory vs PyTorch -> runs/bench_kernels.json
-python harness/run_task.py             # base, then solution -> runs/result.json
+python harness/run_task.py --repeats 2 # base, solution, solution, base -> runs/result.json
 python harness/check_rules.py
 python harness/score.py runs/result.json
 ```
@@ -134,8 +155,8 @@ _link pending_
 
 ## Limitations
 
-- Not yet measured on a T4: speed, memory, kernel share and the bitsandbytes bitwise test are
-  pending; the design is verified on CPU with the Triton interpreter and Soup's tests.
+- Measured on the public rows with the official harness; the jury's hidden rows and seed can
+  move the numbers (base Soup's own time already varies by ~10 % between Kaggle sessions).
 - The fast path is written for this task's case: Qwen2, fp16 autocast, NF4 (double-quant) or
   plain frozen linears, one vanilla LoRA adapter on attention projections, no LoRA on the MLP.
   Other cases (bf16 GPUs, DoRA, gradient checkpointing, generation) run the original code.

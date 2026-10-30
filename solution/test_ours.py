@@ -313,7 +313,7 @@ def test_cast_matches_half():
 
 # ---------------------------------------------------------------- lm_head
 
-@pytest.mark.parametrize("shape", [(4, 512, 1536, 151936)] if ON_GPU else [(2, 7, 64, 1003)])
+@pytest.mark.parametrize("shape", [(1, 512, 1536, 151936)] if ON_GPU else [(2, 7, 64, 1003)])
 def test_lm_head_matches_autocast_linear(shape):
     from solution.patches.qwen2 import Fp16LMHead
 

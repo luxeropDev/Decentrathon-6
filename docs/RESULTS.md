@@ -115,3 +115,29 @@ GPU time of our kernels, steps 3–64 (solution_1 / solution_2, ms):
 The per-block NF4 kernel halves the NF4 time of run 1 (4,264 ms) with bitwise-equal output.
 Base Soup's own wall time varies between Kaggle sessions (85.09 s in run 1, 75.81–76.91 s here),
 which is why the speedup differs between the two runs; the jury measures both sides in one session.
+
+## Run 3 — commit `9e89c05` (lm_head in 8 vocabulary slices), `run_task.py --repeats 2`
+
+| | Base Soup | Ours | Ratio |
+|---|---|---|---|
+| `soup train` wall time, median of 2 | 76.55 s (75.95, 77.15) | **62.77 s** (62.62, 62.92) | speedup **x1.220** |
+| 64 training steps | 54.31 s | 40.48 s | x1.342 |
+| Peak GPU memory (nvidia-smi), max of 2 | 14,345 MiB | **6,421 MiB** | memory ratio **x2.234** |
+| PyTorch reserved peak | — | 6,278 MiB | |
+| Eval loss (public rows) | 2.04965 | 2.04965 | +0.000 % |
+
+`check_rules.py`: **ALL CHECKS PASSED** (10/10); own kernels **14.7 %** (lowest of 2 runs);
+loss curve first step 0.00–0.01 %, mean 0.01 %; time x0.820, memory x0.448 of the base;
+79 Soup tests passed. The slicing removed exactly the expected ~400 MiB (6,821 → 6,421 MiB).
+
+GPU time of our kernels, steps 3–64 (solution_1 / solution_2, ms): `nf4_dequant_kernel`
+2,052.2 / 2,059.6; `cast_fp16_kernel` 971.2 / 980.9 (1,088 launches: 8 slices x 2 per step);
+`rmsnorm_bwd_kernel` 559.4 / 560.2; `rmsnorm_fwd_kernel` 514.3 / 514.9; `ce_bwd_kernel`
+344.2 / 345.0; `qk_rope_kernel` 222.6 / 223.0; `ce_fwd_kernel` 219.5 / 222.3; example SwiGLU
+(not counted) 544.4 + 928.4 / 544.1 + 927.8.
+
+Tests in this run: `pytest solution` 29 passed, 1 failed — the new `test_lm_head` ran out of GPU
+memory inside the test (its fp32 comparison copies of 4 x 512 x 151,936 logits); the test now uses
+1 x 512 tokens with the real vocabulary and hidden size. Benchmarks: RMSNorm x2.92
+(2.612 → 0.895 ms), RoPE x4.57 (2.923 → 0.639 ms), cross-entropy x7.12 (129.414 → 18.173 ms,
+3,564 → 593.5 MB, max error 0.0), NF4 x4.41 (1.031 → 0.234 ms, bitwise equal).
