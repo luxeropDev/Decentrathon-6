@@ -122,3 +122,27 @@ tests (`pytest solution`) in each worktree, Kaggle T4, public rows, seed 1.
 - E11: median step 0.377 s (was 0.537 s); torch max allocated 4,719 MiB.
 - E12: exactly −500 MiB of peak (the fp32 embedding becomes fp16, the per-step cast disappears:
   `cast_fp16_kernel` 968 → 3 ms); median step 0.362 s.
+
+### Session 2 (base 78.0 s / 14,345 MiB / loop 54.69 s / eval 2.04965)
+
+| Commit | Change | GPU tests | Wall s | Peak MiB | Loop s | Eval loss | Own share | Speed | Memory |
+|---|---|---|---|---|---|---|---|---|---|
+| `6226a5e` | E11 + E12 | 32 passed | 53.29 | 4,587 | 31.32 | 2.04966 | 17.2% | x1.464 | x3.127 |
+| `d2c649d` | + E13 fused head + CE | 33 passed | 54.44 | 4,247 | 32.57 | 2.04969 | 17.3% | x1.433 | x3.378 |
+| `2a9c3de` | + E14 recompute, budget 1100 | 34 passed | 57.59 | 3,483 | 35.39 | 2.04963 | 17.4% | x1.354 | x4.119 |
+| `5fb0fe8` | + E16 background compile | **1 failed** | 53.85 | 3,523 | 30.42 | 2.04959 | 17.5% | x1.448 | x4.072 |
+
+E16's failure: the warm-up thread drew `torch.randn` on CUDA, advancing the CUDA RNG that draws
+the LoRA dropout masks (timing-dependent). Fixed in E16b (`0927915`): deterministic inputs.
+
+### Session 3 (base 75.95 s / 14,345 MiB / loop 54.08 s / eval 2.04965), all 34 GPU tests passed
+
+| Commit | ACT_BUDGET_MIB / HEAD_ROWS | Wall s | Peak MiB | Loop s | Eval loss | Own share | Speed | Memory | Median step |
+|---|---|---|---|---|---|---|---|---|---|
+| `0927915` | 1100 / 256 (E16b) | 53.79 | 3,523 | 30.70 | 2.04965 | 17.8% | x1.412 | x4.072 | 0.421 |
+| `718248e` | 1600 / 256 | 51.73 | 3,549 | 28.43 | 2.04964 | 17.4% | x1.468 | x4.042 | 0.393 |
+| `d757f72` | 1600 / 512 | 51.49 | 3,549 | 28.49 | 2.04969 | 17.5% | x1.475 | x4.042 | 0.389 |
+| `40cb962` | no recompute / 512 | 50.73 | 4,327 | 27.55 | 2.04962 | 17.5% | x1.497 | x3.315 | 0.391 |
+
+Below a 1,600 MiB budget the peak no longer follows the layer activations (3,523 at 1,100): the
+extra recomputation only costs time. Candidate: `d757f72`.
