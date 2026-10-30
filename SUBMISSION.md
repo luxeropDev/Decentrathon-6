@@ -16,16 +16,17 @@
 ## Our kernels
 | Kernel (`@triton.jit` name) | File | What it replaces | Share of the training time (check 4) |
 |---|---|---|---|
-| `nf4_dequant_kernel` | `solution/kernels/nf4.py` | bnb absmax + NF4 dequant to fp32 + fp16 cast | 2,052 ms = 5.1 % |
-| `cast_fp16_kernel` | `solution/kernels/cast.py` | autocast fp16 copy of the tied lm_head weight (in 8 slices) | 971 ms = 2.4 % |
-| `rmsnorm_bwd_kernel` | `solution/kernels/rmsnorm.py` | RMSNorm backward, fp32 sum of consumer grads | 559 ms = 1.4 % |
-| `rmsnorm_fwd_kernel` | `solution/kernels/rmsnorm.py` | residual add + Qwen2RMSNorm + per-consumer fp16 casts | 514 ms = 1.3 % |
-| `ce_bwd_kernel` | `solution/kernels/cross_entropy.py` | log-softmax/NLL backward + fp16 cast, in place | 344 ms = 0.9 % |
-| `qk_rope_kernel` | `solution/kernels/rope.py` | LoRA add + RoPE in fp32 + SDPA fp16 cast (fwd/bwd) | 223 ms = 0.6 % |
-| `ce_fwd_kernel` | `solution/kernels/cross_entropy.py` | fp32 upcast + CE, TRL entropy and accuracy, Soup per-row CE | 220 ms = 0.5 % |
+| `nf4_dequant_kernel` | `solution/kernels/nf4.py` | bnb absmax + NF4 dequant to fp32 + fp16 cast | 2,055 ms |
+| `cast_fp16_kernel` | `solution/kernels/cast.py` | autocast fp16 copy of the tied lm_head weight (in 8 slices) | 968 ms |
+| `rmsnorm_bwd_kernel` | `solution/kernels/rmsnorm.py` | RMSNorm backward, fp32 sum of consumer grads | 559 ms |
+| `rmsnorm_fwd_kernel` | `solution/kernels/rmsnorm.py` | residual add + Qwen2RMSNorm + per-consumer fp16 casts | 515 ms |
+| `ce_bwd_kernel` | `solution/kernels/cross_entropy.py` | log-softmax/NLL backward + fp16 cast, in place | 344 ms |
+| `qk_rope_kernel` | `solution/kernels/rope.py` | LoRA add + RoPE in fp32 + SDPA fp16 cast (fwd/bwd) | 223 ms |
+| `ce_fwd_kernel` | `solution/kernels/cross_entropy.py` | fp32 upcast + CE, TRL entropy and accuracy, Soup per-row CE | 220 ms |
 | **all ours** (check 4, lowest of 2 runs) | | | **14.7 %** |
 
-Times: run 3 (`9e89c05`), solution_1, steps 3–64 (40.5 s); percentages of that loop time.
+Times: run 4 (`07de768`), solution_1, GPU time of steps 3–64 measured by the harness's CUDA
+events; check 4 divides their sum by the wall time of those steps.
 
 Ideas taken from other work (we wrote the code ourselves): online softmax (Milakov &
 Gimelshein 2018); fused large-vocabulary cross-entropy (Liger Kernel, Unsloth — ideas only);
@@ -34,14 +35,14 @@ Triton tutorials (row-per-program normalization).
 ## Results on Kaggle T4 (from `runs/result.json` and `runs/checks.json` of the notebook above)
 | | Base Soup | Ours | Ratio |
 |---|---|---|---|
-| Time of `soup train`, s (median of 2) | 76.55 | 62.77 | speedup x1.220 |
+| Time of `soup train`, s (median of 2) | 76.25 | 62.62 | speedup x1.218 |
 | Peak GPU memory, MiB (max of 2) | 14,345 | 6,421 | base/ours x2.234 |
-| Eval loss (public rows) | 2.04965 | 2.04965 | +0.000 % vs base |
+| Eval loss (public rows) | 2.04968 | 2.04967 | −0.000 % vs base |
 
-Run 3, commit `9e89c05`, `run_task.py --repeats 2` in Kaggle notebook
+Run 4, commit `07de768` (final code; later commits change documentation only), `run_task.py --repeats 2` in Kaggle notebook
 `ryskeldyaslan/notebookca3dbffdac` (draft session, not yet a saved public version).
 
-- [x] All 10 checks of `harness/check_rules.py` passed (runs 1, 2 and 3)
+- [x] All 10 checks of `harness/check_rules.py` passed (runs 1, 2, 3 and 4)
 - [x] README.md rewritten for our solution: what we did, how to run it, results, limits
 
 ## Presentation covers

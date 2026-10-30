@@ -67,6 +67,7 @@ The Kaggle token got Contents: Read-only for `luxeropDev/Decentrathon-6`; the no
 | 1 | `cbbbb09` | 28 passed, 1 failed (test criterion) | 79 passed | 10/10 | x1.316 | x2.103 | −0.000 % |
 | 2 | `2a1414d` | 29 passed | 79 passed | 10/10 | x1.216 | x2.103 | −0.001 % |
 | 3 | `9e89c05` | 29 passed, 1 failed (test OOM in the test itself) | 79 passed | 10/10 | x1.220 | x2.234 | +0.000 % |
+| 4 | `07de768` | **30 passed** | 79 passed | **10/10** | x1.218 | x2.234 | −0.000 % |
 
 Fixes made from these runs: the RMSNorm fp16-gradient test criterion (run 1), the benchmark's
 cross-entropy unpacking (run 1), the summary's kernel share counting the example (run 1), the

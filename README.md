@@ -79,7 +79,7 @@ optimizer, schedule, Soup settings and outputs (`rewind.jsonl`, entropy, accurac
 
 `python -m pytest solution -q` (GPU) or `TRITON_INTERPRET=1 python -m pytest solution -q` (CPU):
 
-Measured on the Kaggle T4 (run 2, commit `2a1414d`: **29 passed, 0 failed**; real shapes
+Measured on the Kaggle T4 (run 4, commit `07de768`: **30 passed, 0 failed**; real shapes
 4 x 512 tokens, hidden 1536, 12/2 heads x 128, vocabulary 151,936):
 
 | Test | Reference | Result on the T4 |
@@ -90,6 +90,7 @@ Measured on the Kaggle T4 (run 2, commit `2a1414d`: **29 passed, 0 failed**; rea
 | NF4 dequant, 4 real shapes x double quant on/off | bitsandbytes `dequantize_4bit` | **bitwise equal** (8/8) |
 | NF4Linear forward and backward | bitsandbytes `matmul_4bit` path | bitwise equal |
 | Whole training step through the patched `SFTTrainer.compute_loss`, tiny Qwen2 in 4-bit NF4 + LoRA | original transformers/peft/bnb, fp32 logits as accelerate gives them, TRL formulas, Soup `row_losses` | loss 6.918153 vs 6.918151; entropy, accuracy, token and rewind counts equal; LoRA grads rel. ≤ 7.5e-4 |
+| lm_head in 8 vocabulary slices, fwd/bwd, 1 x 512 x 1536 x 151,936 | autocast `F.linear` on fp16 | passed |
 | Soup's 79 regression tests with `apply()` | — | **79 passed** |
 
 The same tests run on CPU in the Triton interpreter with small shapes
@@ -98,21 +99,23 @@ The same tests run on CPU in the Triton interpreter with small shapes
 ## Performance and memory (Kaggle T4)
 
 Official `harness/run_task.py --repeats 2` (base, solution, solution, base in one Kaggle
-session) and `harness/check_rules.py`, commit `9e89c05`, Tesla T4 (all runs, every kernel's
+session) and `harness/check_rules.py`, commit `07de768`, Tesla T4 (all runs, every kernel's
 time: [docs/RESULTS.md](docs/RESULTS.md)):
 
 | Metric | Base Soup | Optimized | Improvement |
 |---|---|---|---|
-| Training time (`soup train`, median of 2) | 76.55 s | **62.77 s** | **x1.220** faster |
-| 64 training steps | 54.31 s | 40.48 s | x1.342 |
+| Training time (`soup train`, median of 2) | 76.25 s | **62.62 s** | **x1.218** faster |
+| 64 training steps | 54.26 s | 40.43 s | x1.342 |
 | Peak GPU VRAM (nvidia-smi, max of 2) | 14,345 MiB | **6,421 MiB** | **x2.234** less (−7,924 MiB) |
-| Evaluation loss (public rows 40000–40255) | 2.04965 | 2.04965 | +0.000 % |
+| Evaluation loss (public rows 40000–40255) | 2.04968 | 2.04967 | −0.000 % |
 | Our kernels' share of training time (check 4) | | 14.7 % | ≥ 5 % required |
 | `check_rules.py` | | **ALL 10 CHECKS PASSED** | |
+| GPU tests (`pytest solution`) / Soup tests | | 30 / 30 passed, 79 / 79 passed | |
 
 Earlier runs, same harness: run 1 (`cbbbb09`, 1 repeat) 85.09 → 64.67 s (x1.316), 14,345 →
-6,821 MiB (x2.103), own kernels 20.1 %; run 2 (`2a1414d`, 2 repeats, faster NF4 kernel) 76.36 →
-62.77 s (x1.216), 6,821 MiB (x2.103), own kernels 14.7 %. All 10 checks passed in every run. Base
+6,821 MiB (x2.103), own kernels 20.1 %; run 2 (`2a1414d`, faster NF4 kernel) 76.36 → 62.77 s
+(x1.216), 6,821 MiB (x2.103); run 3 (`9e89c05`, lm_head in slices) 76.55 → 62.77 s (x1.220),
+6,421 MiB (x2.234). All 10 checks passed in every run. Base
 Soup's own wall time varies between Kaggle sessions (85.1 s vs 76.4 s), so compare ratios within
 a run.
 

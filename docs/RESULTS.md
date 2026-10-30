@@ -141,3 +141,23 @@ memory inside the test (its fp32 comparison copies of 4 x 512 x 151,936 logits);
 1 x 512 tokens with the real vocabulary and hidden size. Benchmarks: RMSNorm x2.92
 (2.612 → 0.895 ms), RoPE x4.57 (2.923 → 0.639 ms), cross-entropy x7.12 (129.414 → 18.173 ms,
 3,564 → 593.5 MB, max error 0.0), NF4 x4.41 (1.031 → 0.234 ms, bitwise equal).
+
+## Run 4 — commit `07de768` (final code; later commits change documentation only), `--repeats 2`
+
+| | Base Soup | Ours | Ratio |
+|---|---|---|---|
+| `soup train` wall time, median of 2 | 76.25 s (75.65, 76.86) | **62.62 s** (62.67, 62.57) | speedup **x1.218** |
+| 64 training steps | 54.26 s | 40.43 s | x1.342 |
+| Peak GPU memory (nvidia-smi), max of 2 | 14,345 MiB | **6,421 MiB** | memory ratio **x2.234** |
+| PyTorch reserved peak | — | 6,278 MiB | |
+| Eval loss (public rows) | 2.04968 | 2.04967 | −0.000 % |
+
+- `pytest solution`: **30 passed**, 0 failed. `SOUP_APPLY_SOLUTION=1 pytest tests`: **79 passed**.
+- `check_rules.py`: **ALL CHECKS PASSED** (10/10); own kernels **14.7 %** (lowest of 2 runs);
+  loss curve first step 0.00–0.01 %, mean 0.01 %; time x0.821, memory x0.448 of the base.
+- Our kernels, steps 3–64 (solution_1 / solution_2, ms): `nf4_dequant_kernel` 2,055.2 / 2,052.3;
+  `cast_fp16_kernel` 968.5 / 978.0; `rmsnorm_bwd_kernel` 559.3 / 559.2; `rmsnorm_fwd_kernel`
+  514.7 / 514.6; `ce_bwd_kernel` 344.1 / 344.9; `qk_rope_kernel` 223.3 / 222.4; `ce_fwd_kernel`
+  219.5 / 221.6; example SwiGLU (not counted) 544.3 + 928.6 / 544.6 + 927.9.
+- Benchmarks in this run: RMSNorm 2.637 → 0.898 ms (x2.94); NF4 1.023 → 0.223 ms (x4.59);
+  cross-entropy x7.12, 3,564 → 593.5 MB, max error 0.0.
