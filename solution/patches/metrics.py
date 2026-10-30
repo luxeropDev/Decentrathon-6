@@ -1,109 +1,115 @@
-"""Soup's per-step metrics from the fused cross-entropy, instead of new passes over the logits.
+"""TRL's and Soup's per-step metrics from the fused cross-entropy, without materialized logits.
 
-Every training step TRL computes the token entropy from the full logits, Soup's rewind recorder
-computes a cross-entropy per row for `rewind.jsonl`, and accelerate first turns the fp16 logits
-into an fp32 copy (1.2 GB) for both. The fused cross-entropy kernel already computed, in fp32 and
-from the same logits, the per-token loss and entropy these metrics are made of. The logits it
-saw are registered here (by identity, through a weak reference), and:
+Every training step TRL's `SFTTrainer.compute_loss` computes `entropy` and `mean_token_accuracy`
+from the full [tokens, 151,936] logits, and Soup's rewind recorder computes a cross-entropy per
+row for `rewind.jsonl`; under fp16 accelerate first turns the logits into an fp32 copy (1.2 GB)
+for them, and TRL's accuracy makes another contiguous copy.
 
-- accelerate's `convert_to_fp32` leaves exactly that tensor in fp16 (all other outputs as before);
-- TRL's `entropy_from_logits` returns the kernel's per-token entropy for it;
-- Soup's `row_losses` builds each row's mean loss from the kernel's per-token losses, with the
-  same masking and fp32 reduction as Soup.
-
-Any other tensor goes to the original functions. Token accuracy is computed by TRL itself from
-the fp16 logits: argmax of the fp16 values is the argmax of their exact fp32 upcast.
+Soup 0.77.0 already has the path for a forward that returns no logits (#1693,
+`soup_cli.utils.stream_loss_chunk`): the trainer logs TRL's three columns from per-token terms
+(`_log_trl_metrics`, TRL's formulas) and the rewind recorder takes the per-row losses from
+`trainer._soup_chunked_step.token_loss`. We use exactly that path. Our patch of
+`trl.SFTTrainer.compute_loss` runs transformers' `Trainer.compute_loss` while `capture()` is
+active; the fast path of `Qwen2ForCausalLM.forward` then records a `ChunkedStep` built from the
+cross-entropy kernel (per-token loss, entropy and argmax, all computed in fp32 from the fp16
+logits, i.e. the values base Soup computes from its fp32 copy) and returns `logits=None`. If the
+model did not take the fast path, the step is built from the returned logits with TRL's own
+functions. Any other case (eval, liger, prompt tuning, aux loss, a custom loss) runs TRL's
+original `compute_loss`.
 """
 
-import weakref
+import contextlib
 
 import torch
 
-_last = None  # (weakref to the logits, token loss [B*T], entropy [B*T]) of the latest step
+_capture = None  # list receiving the step of the forward running inside `capture()`
 
 
-def register(logits, token_loss, entropy):
-    global _last
-    _last = (weakref.ref(logits), token_loss, entropy)
+@contextlib.contextmanager
+def capture():
+    """While active, Qwen2ForCausalLM's fast path records its step here and returns no logits."""
+    global _capture
+    previous, _capture = _capture, []
+    try:
+        yield _capture
+    finally:
+        _capture = previous
 
 
-def lookup(logits):
-    """(token_loss, entropy) computed for exactly this tensor, else None."""
-    if _last is None or not torch.is_tensor(logits):
-        return None
-    ref, token_loss, entropy = _last
-    return (token_loss, entropy) if ref() is logits else None
+def capturing():
+    return _capture is not None
 
 
-def current_logits():
-    return _last[0]() if _last is not None else None
+def make_step(token_loss, entropy, argmax, labels, ignore_index=-100):
+    """Soup's ChunkedStep from the cross-entropy kernel's per-position outputs."""
+    from soup_cli.utils.stream_loss_chunk import ChunkedStep
+
+    batch, seq = labels.shape
+    shift = labels[:, 1:]
+    labelled = shift != ignore_index
+    correct = (argmax.view(batch, seq)[:, :-1].to(shift.dtype) == shift) & labelled
+    return ChunkedStep(token_entropy=entropy.view(batch, seq),
+                       token_loss=token_loss.view(batch, seq), correct=correct,
+                       labelled=labelled)
 
 
-def _install_accelerate():
-    from accelerate.utils import operations
-
-    original = operations.convert_to_fp32
-
-    def convert_to_fp32(tensor):
-        keep = current_logits()
-        if keep is None:
-            return original(tensor)
-
-        def is_half(value):
-            return (torch.is_tensor(value) or hasattr(value, "dtype")) and value is not keep \
-                and value.dtype in (torch.float16, torch.bfloat16)
-
-        return operations.recursively_apply(lambda value: value.float(), tensor, test_type=is_half)
-
-    convert_to_fp32.__wrapped__ = original
-    operations.convert_to_fp32 = convert_to_fp32
+def record(step):
+    _capture.append(step)
 
 
-def _install_trl():
-    from trl.trainer import sft_trainer
+def _step_from_logits(logits, labels):
+    """The same ChunkedStep from real logits, with TRL's formulas (fp32, as base Soup sees them)."""
+    from soup_cli.utils.stream_loss_chunk import ChunkedStep
+    from trl.trainer.utils import entropy_from_logits
 
-    original = sft_trainer.entropy_from_logits
+    with torch.no_grad():
+        logits = logits.float()
+        shift = labels[:, 1:]
+        labelled = shift != -100
+        correct = (logits[:, :-1].argmax(dim=-1) == shift) & labelled
+        token_loss = torch.nn.functional.cross_entropy(
+            logits[:, :-1].transpose(1, 2), shift, ignore_index=-100, reduction="none")
+        token_loss = torch.nn.functional.pad(token_loss, (0, 1))
+        return ChunkedStep(token_entropy=entropy_from_logits(logits), token_loss=token_loss,
+                           correct=correct, labelled=labelled)
 
-    def entropy_from_logits(logits, chunk_size=128):
-        hit = lookup(logits)
-        if hit is None:
-            return original(logits, chunk_size)
-        return hit[1].view(logits.shape[:-1])
 
-    entropy_from_logits.__wrapped__ = original
-    sft_trainer.entropy_from_logits = entropy_from_logits
-
-
-def _install_soup():
-    from soup_cli.trainer import rewind_hf
-
-    original = rewind_hf.row_losses
-
-    def row_losses(logits, labels):
-        hit = lookup(logits)
-        if hit is None:
-            return original(logits, labels)
-        batch, seq = logits.shape[0], logits.shape[1]
-        with torch.no_grad():
-            token_ce = hit[0].view(batch, seq)[:, :-1]  # position t scores labels[:, t + 1]
-            mask = (labels[:, 1:] != -100).to(token_ce.dtype)
-            tokens = mask.sum(dim=1)
-            means = (token_ce * mask).sum(dim=1) / tokens.clamp(min=1.0)
-        return [float(v) for v in means.tolist()], [int(n) for n in tokens.tolist()]
-
-    row_losses.__wrapped__ = original
-    rewind_hf.row_losses = row_losses
+def _eligible(trainer, model, inputs):
+    return (getattr(model, "training", False) and "labels" in inputs
+            and "shift_labels" not in inputs
+            and not getattr(trainer.args, "use_liger_kernel", False)
+            and not getattr(trainer, "num_virtual_tokens", 0)
+            and not getattr(trainer, "aux_loss_enabled", False)
+            and getattr(trainer, "label_smoother", None) is None
+            and getattr(trainer, "compute_loss_func", None) is None
+            and hasattr(trainer, "_metrics"))
 
 
 def install():
-    """Install the three hooks; returns the names of those that could be installed."""
-    done = []
-    for name, fn in (("accelerate.convert_to_fp32", _install_accelerate),
-                     ("trl.entropy_from_logits", _install_trl),
-                     ("soup.rewind_hf.row_losses", _install_soup)):
-        try:
-            fn()
-            done.append(name)
-        except ImportError:
-            pass
-    return done
+    import trl
+    from soup_cli.utils.stream_loss_chunk import STEP_ATTR, _log_trl_metrics
+    from transformers import Trainer
+
+    original = trl.SFTTrainer.compute_loss
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        if not _eligible(self, model, inputs):
+            return original(self, model, inputs, return_outputs=return_outputs,
+                            num_items_in_batch=num_items_in_batch)
+        # as TRL's compute_loss does before it delegates
+        inputs.pop("_prediction_loss_only", None)
+        inputs["use_cache"] = False
+        with capture() as steps:
+            loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True,
+                                                 num_items_in_batch=num_items_in_batch)
+        logits = getattr(outputs, "logits", None)
+        step = steps[-1] if steps and logits is None else _step_from_logits(logits,
+                                                                             inputs["labels"])
+        # the rewind recorder reads the per-row losses from here when there are no logits
+        setattr(self, STEP_ATTR, step if logits is None else None)
+        _log_trl_metrics(self, "train", inputs, step)
+        return (loss, outputs) if return_outputs else loss
+
+    compute_loss.__wrapped__ = original
+    trl.SFTTrainer.compute_loss = compute_loss
+    return ["trl.SFTTrainer.compute_loss"]

@@ -7,7 +7,8 @@ the original transformers / bitsandbytes code and once through our patches. On a
 loaded in 4-bit NF4 with double quantization exactly as Soup does; in the Triton interpreter
 (TRITON_INTERPRET=1, CPU) it uses plain linears, which still exercises every kernel and the wiring.
 
-Compared: loss, logits, every LoRA gradient, TRL's entropy and Soup's per-row losses.
+Compared: loss, every LoRA gradient, the entropy / accuracy / token count TRL logs and Soup's
+rewind per-row losses and token counts.
 """
 
 import os
@@ -74,30 +75,81 @@ def reset_bnb(model):
             module.compute_dtype = torch.float16
 
 
-def train_step(model, batch, upcast_logits):
-    from trl.trainer import sft_trainer
-    from soup_cli.trainer import rewind_hf
+class StandInTrainer:
+    """What transformers' Trainer.compute_loss and TRL's metric logging read from a trainer."""
 
-    reset_bnb(model)
-    torch.manual_seed(2)  # the LoRA dropout masks
-    with torch.autocast(DEVICE, dtype=torch.float16):
-        out = model(**batch, use_cache=False)
-    logits = out.logits
-    with torch.no_grad():
-        # base Soup sees fp32 logits here (accelerate upcasts the model outputs under fp16);
-        # ours keeps the fp16 logits the fused cross-entropy registered
-        seen = logits.float() if upcast_logits else logits
-        entropy = sft_trainer.entropy_from_logits(seen)
-        mask = batch["attention_mask"]
-        entropy = (torch.sum(entropy * mask) / mask.sum()).item()
-        rows, tokens = rewind_hf.row_losses(seen, batch["labels"])
-    (out.loss * 1024.0).backward()
+    def __init__(self):
+        from collections import defaultdict
+        from types import SimpleNamespace
+
+        self.args = SimpleNamespace(use_liger_kernel=False, average_tokens_across_devices=False)
+        self.accelerator = SimpleNamespace(gather_for_metrics=lambda x: x,
+                                           unwrap_model=lambda m: m, parallelism_config=None,
+                                           num_processes=1)
+        self.label_smoother = self.compute_loss_func = None
+        self.model_accepts_loss_kwargs = True
+        self.num_virtual_tokens, self.aux_loss_enabled = 0, False
+        self._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
+        self._total_train_tokens = 0
+
+
+def lora_grads(model):
     grads = {}
     for name, param in model.named_parameters():
         if param.requires_grad:
             grads[name] = param.grad.detach().float().clone()
             param.grad = None
-    return out.loss.detach().float(), logits.detach().float(), entropy, rows, tokens, grads
+    return grads
+
+
+def base_step(model, batch):
+    """Base Soup: the model output upcast by accelerate, TRL's metric formulas, Soup's rewind."""
+    from accelerate.utils.operations import convert_to_fp32
+    from soup_cli.trainer.rewind_hf import row_losses
+    from trl.trainer.utils import entropy_from_logits
+
+    reset_bnb(model)
+    torch.manual_seed(2)  # the LoRA dropout masks
+    count = (batch["labels"][:, 1:] != -100).sum()
+    with torch.autocast(DEVICE, dtype=torch.float16):
+        out = convert_to_fp32(model(**batch, use_cache=False, num_items_in_batch=count))
+    with torch.no_grad():
+        mask = batch["attention_mask"]
+        entropy = (torch.sum(entropy_from_logits(out.logits) * mask) / mask.sum()).item()
+        shift = batch["labels"][:, 1:]
+        labelled = shift != -100
+        accuracy = (((out.logits[:, :-1].argmax(-1) == shift) & labelled).sum()
+                    / labelled.sum()).item()
+        rows = row_losses(out.logits, batch["labels"])
+    (out.loss * 1024.0).backward()
+    metrics = {"entropy": entropy, "mean_token_accuracy": accuracy,
+               "num_tokens": int(mask.sum())}
+    return out.loss.detach().float(), metrics, rows, lora_grads(model)
+
+
+def our_step(model, batch):
+    """Ours: the patched trl.SFTTrainer.compute_loss, as Soup's trainer calls it."""
+    import trl
+    from soup_cli.trainer.rewind_hf import row_losses_from_token_losses
+    from soup_cli.utils.stream_loss_chunk import STEP_ATTR
+
+    reset_bnb(model)
+    torch.manual_seed(2)
+    trainer = StandInTrainer()
+    count = (batch["labels"][:, 1:] != -100).sum()
+    with torch.autocast(DEVICE, dtype=torch.float16):
+        loss, outputs = trl.SFTTrainer.compute_loss(trainer, model, dict(batch),
+                                                    return_outputs=True,
+                                                    num_items_in_batch=count)
+    assert outputs.logits is None, "the fast path did not run"
+    step = getattr(trainer, STEP_ATTR)
+    rows = row_losses_from_token_losses(step.token_loss, batch["labels"])
+    (loss * 1024.0).backward()
+    logged = trainer._metrics["train"]
+    metrics = {"entropy": logged["entropy"][0],
+               "mean_token_accuracy": logged["mean_token_accuracy"][0],
+               "num_tokens": logged["num_tokens"][0]}
+    return loss.detach().float(), metrics, rows, lora_grads(model)
 
 
 def test_patched_step_matches_original(tmp_path, monkeypatch):
@@ -119,38 +171,33 @@ def test_patched_step_matches_original(tmp_path, monkeypatch):
 
     with monkeypatch.context() as m:  # the reference: the original functions of every patch
         import bitsandbytes
-        from accelerate.utils import operations
-        from soup_cli.trainer import rewind_hf
-        from trl.trainer import sft_trainer
         from transformers.models.qwen2 import modeling_qwen2
 
         for name, original in qwen2.ORIGINALS.items():
             cls_name, attr = name.split(".")
             m.setattr(getattr(modeling_qwen2, cls_name), attr, original)
-        for module, attr in ((bitsandbytes, "matmul_4bit"), (operations, "convert_to_fp32"),
-                             (sft_trainer, "entropy_from_logits"), (rewind_hf, "row_losses")):
-            m.setattr(module, attr, getattr(module, attr).__wrapped__)
-        from transformers.models.qwen2.modeling_qwen2 import Qwen2MLP
-
-        m.setattr(Qwen2MLP, "forward", lambda self, x: self.down_proj(
+        m.setattr(bitsandbytes, "matmul_4bit", bitsandbytes.matmul_4bit.__wrapped__)
+        m.setattr(modeling_qwen2.Qwen2MLP, "forward", lambda self, x: self.down_proj(
             self.act_fn(self.gate_proj(x)) * self.up_proj(x)))
-        ref = train_step(model, batch, upcast_logits=True)
+        ref = base_step(model, batch)
 
     with monkeypatch.context() as m:
         m.setattr(qwen2, "DEVICES", ("cuda", "cpu"))
         m.setattr(qwen2, "fused_add_rmsnorm", counting_norm)
-        ours = train_step(model, batch, upcast_logits=False)
-    assert calls["norm"] == 2 * 2 + 1, "the fast path did not run"
+        ours = our_step(model, batch)
+    assert calls["norm"] == 2 * 2 + 1, "the decoder fast path did not run"
 
     loss_tol, grad_tol = (1e-4, 2e-2) if ON_GPU else (5e-3, 5e-2)
     print(f"\nloss ours {ours[0].item():.6f} base {ref[0].item():.6f}")
+    print(f"metrics ours {ours[1]} base {ref[1]}")
     assert abs(ours[0] - ref[0]) <= loss_tol * abs(ref[0])
-    torch.testing.assert_close(ours[1], ref[1], rtol=2e-2, atol=2e-2)
-    assert abs(ours[2] - ref[2]) <= 1e-3 * abs(ref[2])
-    assert ours[4] == ref[4]
-    for a, b in zip(ours[3], ref[3]):
+    assert ours[1]["num_tokens"] == ref[1]["num_tokens"]
+    assert abs(ours[1]["entropy"] - ref[1]["entropy"]) <= 1e-3 * abs(ref[1]["entropy"])
+    assert abs(ours[1]["mean_token_accuracy"] - ref[1]["mean_token_accuracy"]) <= 0.02
+    assert ours[2][1] == ref[2][1]  # rewind token counts
+    for a, b in zip(ours[2][0], ref[2][0]):
         assert abs(a - b) <= 1e-3 * abs(b)
-    for name, g in ref[5].items():
-        err = (ours[5][name] - g).norm() / g.norm().clamp(min=1e-12)
+    for name, g in ref[3].items():
+        err = (ours[3][name] - g).norm() / g.norm().clamp(min=1e-12)
         print(f"{name}: relative grad error {err.item():.2e}")
         assert err <= grad_tol, name

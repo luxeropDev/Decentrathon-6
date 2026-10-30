@@ -14,7 +14,8 @@ nothing here is estimated and presented as measured.
 | E4 | `ce_fwd_kernel` / `ce_bwd_kernel` (loss, lse, entropy from fp16 logits) | 1 row / program, BLOCK=4096, 8 warps | loss ≤ 1e-5 rel., entropy ≤ 1e-4, Soup row losses ≤ 1e-5, grad ≤ 2 fp16 ulp | in production |
 | E5 | `nf4_dequant_kernel` (double-quant absmax + NF4 -> fp16) | BLOCK=2048, 4 warps, FMA off | bitwise vs reference decoding (CPU); vs bitsandbytes: test on T4 | in production (pending T4 bitwise test) |
 | E6 | `cast_fp16_kernel` (lm_head weight, not kept across the step) | BLOCK=4096, 4 warps | equal to `.half()` | in production |
-| E7 | metrics from the CE kernel; accelerate keeps the registered logits fp16 | — | entropy / row losses match fp32 references | in production |
+| E7 | metrics from the CE kernel through Soup's no-logits path (first version patched accelerate's `convert_to_fp32`; replaced because accelerate is not in the rules' list) | — | entropy, token counts, rewind counts equal to base; loss 1.6e-6 | in production |
+| E8 | CE gradient written in place over the logits (they are not returned any more) | — | equal to the out-of-place gradient | in production |
 
 ## Measurements
 
@@ -29,6 +30,4 @@ nothing here is estimated and presented as measured.
 ## Next experiments (after the first T4 run)
 
 1. Block sizes / warps of the CE kernels (4096/8 vs 2048/4, 8192/8) and RMSNorm (4 vs 8 warps).
-2. Override TRL's accuracy to use an argmax from the CE kernel, then write the CE gradient in
-   place into the logits buffer (−622 MB at the peak, Liger-style in-place gradient).
-3. Warm-up compile of the kernels in a thread while Soup loads the model (compile time counts).
+2. Warm-up compile of the kernels in a thread while Soup loads the model (compile time counts).

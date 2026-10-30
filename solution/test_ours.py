@@ -183,8 +183,9 @@ def test_cross_entropy_matches_transformers(shape, with_count):
     labels[-1, -2:] = -100        # padding
     count = (labels[..., 1:] != -100).sum() if with_count else None
 
-    loss, token_loss, entropy = causal_lm_cross_entropy(logits, labels, count)
+    loss, token_loss, entropy, argmax = causal_lm_cross_entropy(logits, labels, count)
     ref = ForCausalLMLoss(logits, labels, vocab, num_items_in_batch=count)
+    assert torch.equal(argmax.long(), logits.detach().argmax(-1).reshape(-1))
     report("ce loss", loss.detach(), ref.detach())
     torch.testing.assert_close(loss, ref, rtol=1e-5, atol=1e-6)
 
@@ -206,6 +207,13 @@ def test_cross_entropy_matches_transformers(shape, with_count):
     (ForCausalLMLoss(logits, labels, vocab, num_items_in_batch=count) * grad_scale).backward()
     report("ce grad", mine_grad, logits.grad)
     assert fp16_ulps(mine_grad, logits.grad).max() <= 2
+
+    # in-place gradient: written over a copy of the logits, which is then the gradient
+    copy = logits.detach().clone().requires_grad_()
+    head = copy * 1  # a non-leaf, like the lm_head output
+    loss2 = causal_lm_cross_entropy(head, labels, count, inplace_grad=True)[0]
+    (loss2 * grad_scale).backward()
+    assert torch.equal(copy.grad, mine_grad)
 
 
 # ---------------------------------------------------------------- NF4

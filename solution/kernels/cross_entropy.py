@@ -23,18 +23,24 @@ NUM_WARPS = 8
 
 
 @triton.jit(do_not_specialize=["n_cols", "ignore_index"])
-def ce_fwd_kernel(logits_ptr, labels_ptr, loss_ptr, lse_ptr, ent_ptr, n_cols, ignore_index,
-                  BLOCK: tl.constexpr):
+def ce_fwd_kernel(logits_ptr, labels_ptr, loss_ptr, lse_ptr, ent_ptr, argmax_ptr, n_cols,
+                  ignore_index, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     base = logits_ptr + row * n_cols
     m = -1e30  # running max (finite, so the first rescale is exp(-huge) = 0, never nan)
     s = 0.0    # sum exp(z - m)
     t = 0.0    # sum exp(z - m) * (z - m)
+    best = -float("inf")  # argmax: first index of the largest value, as torch.argmax
+    best_idx = 0
     for start in range(0, n_cols, BLOCK):
         cols = start + tl.arange(0, BLOCK)
         mask = cols < n_cols
         z = tl.load(base + cols, mask=mask, other=float("-inf")).to(tl.float32)
-        m_new = tl.maximum(m, tl.max(z, axis=0))
+        c_max, c_idx = tl.max(z, axis=0, return_indices=True, return_indices_tie_break_left=True)
+        if c_max > best:
+            best = c_max
+            best_idx = start + c_idx
+        m_new = tl.maximum(m, c_max)
         alpha = tl.exp(m - m_new)
         e = tl.exp(z - m_new)
         zc = tl.where(mask, z - m_new, 0.0)
@@ -49,6 +55,7 @@ def ce_fwd_kernel(logits_ptr, labels_ptr, loss_ptr, lse_ptr, ent_ptr, n_cols, ig
     tl.store(loss_ptr + row, tl.where(valid, lse - target, 0.0))
     tl.store(lse_ptr + row, lse)
     tl.store(ent_ptr + row, log_s - t / s)
+    tl.store(argmax_ptr + row, best_idx)
 
 
 @triton.jit(do_not_specialize=["n_cols", "ignore_index"])
@@ -70,10 +77,16 @@ def ce_bwd_kernel(logits_ptr, labels_ptr, lse_ptr, scale_ptr, grad_ptr, n_cols, 
 
 
 class FusedCausalLMCrossEntropy(torch.autograd.Function):
-    """loss = sum of token losses / denom; also returns per-token loss and entropy (no grad)."""
+    """loss = sum of token losses / denom; also returns per-token loss, entropy and argmax.
+
+    With `inplace_grad` the backward writes the gradient over the logits it saved (each element
+    is read, then overwritten by the same thread), so no second [tokens, vocab] buffer exists at
+    the start of backward. Only for logits nothing else reads after the loss: the caller
+    guarantees that (Qwen2ForCausalLM's fast path does not return them in that case).
+    """
 
     @staticmethod
-    def forward(ctx, logits, shift_labels, denom, ignore_index):
+    def forward(ctx, logits, shift_labels, denom, ignore_index, inplace_grad):
         n_cols = logits.shape[-1]
         flat = logits.reshape(-1, n_cols)
         if not flat.is_contiguous():
@@ -83,35 +96,38 @@ class FusedCausalLMCrossEntropy(torch.autograd.Function):
         token_loss = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
         lse = torch.empty_like(token_loss)
         entropy = torch.empty_like(token_loss)
+        argmax = torch.empty(n_rows, dtype=torch.int32, device=logits.device)
         if n_rows:
-            ce_fwd_kernel[(n_rows,)](flat, labels, token_loss, lse, entropy, n_cols, ignore_index,
-                                     BLOCK=FWD_BLOCK, num_warps=NUM_WARPS)
+            ce_fwd_kernel[(n_rows,)](flat, labels, token_loss, lse, entropy, argmax, n_cols,
+                                     ignore_index, BLOCK=FWD_BLOCK, num_warps=NUM_WARPS)
         if denom is None:  # reduction="mean" over the supervised tokens
             denom = (labels != ignore_index).sum()
         loss = token_loss.sum() / denom
         ctx.save_for_backward(flat, labels, lse)
         ctx.denom, ctx.ignore_index, ctx.shape = denom, ignore_index, logits.shape
-        ctx.mark_non_differentiable(token_loss, entropy)
-        return loss, token_loss, entropy
+        ctx.inplace_grad = inplace_grad
+        ctx.mark_non_differentiable(token_loss, entropy, argmax)
+        return loss, token_loss, entropy, argmax
 
     @staticmethod
-    def backward(ctx, grad_loss, _grad_token_loss, _grad_entropy):
+    def backward(ctx, grad_loss, *_unused):
         flat, labels, lse = ctx.saved_tensors
         scale = (grad_loss / ctx.denom).to(torch.float32).reshape(1)
-        grad = torch.empty_like(flat)
+        grad = flat if ctx.inplace_grad else torch.empty_like(flat)
         n_rows, n_cols = flat.shape
         if n_rows:
             ce_bwd_kernel[(n_rows,)](flat, labels, lse, scale, grad, n_cols, ctx.ignore_index,
                                      BLOCK=BWD_BLOCK, num_warps=NUM_WARPS)
-        return grad.view(ctx.shape), None, None, None
+        return grad.view(ctx.shape), None, None, None, None
 
 
-def causal_lm_cross_entropy(logits, labels, num_items_in_batch=None, ignore_index=-100):
+def causal_lm_cross_entropy(logits, labels, num_items_in_batch=None, ignore_index=-100,
+                            inplace_grad=False):
     """ForCausalLMLoss on fp16 logits [B, T, V] without an fp32 copy.
 
-    Returns (loss, token_loss [B*T], entropy [B*T]): token_loss[b*T + t] is the cross-entropy of
-    labels[b, t + 1] (0 where ignored or at the last position), entropy is the Shannon entropy of
-    softmax(logits[b, t]) for every position, both in fp32.
+    Returns (loss, token_loss, entropy, argmax), each per position [B*T]: token_loss[b*T + t] is
+    the cross-entropy of labels[b, t + 1] (0 where ignored and at the last position), entropy the
+    Shannon entropy of softmax(logits[b, t]) (fp32), argmax the first index of its maximum.
     """
     if logits.dtype != torch.float16 or logits.dim() != 3:
         raise ValueError("causal_lm_cross_entropy expects fp16 logits [B, T, V]")
@@ -120,4 +136,5 @@ def causal_lm_cross_entropy(logits, labels, num_items_in_batch=None, ignore_inde
     denom = num_items_in_batch
     if torch.is_tensor(denom):
         denom = denom.to(logits.device)
-    return FusedCausalLMCrossEntropy.apply(logits, shift_labels, denom, ignore_index)
+    return FusedCausalLMCrossEntropy.apply(logits, shift_labels, denom, ignore_index,
+                                           bool(inplace_grad))

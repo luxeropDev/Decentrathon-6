@@ -35,7 +35,7 @@ h2 = h + o_proj(attn)                            h2, xg, xu = rmsnorm(h + o)    
 silu(gate(x)) * up(x)          4 x fp32 [T,8960] swiglu(gate(xg), up(xu)) fp16 (kit example)
 weight NF4 -> fp32 -> fp16      3+ kernels        weight NF4 -> fp16                       1 kernel
 lm_head weight fp16 copy kept to backward        cast before fwd and again before bwd     1 kernel
-CE on fp32 logits; entropy & rewind re-read them CE + lse + entropy from fp16 logits      2 kernels
+CE on fp32 logits; metrics re-read 3 fp32 copies CE + lse + entropy + argmax, fp16 logits 2 kernels
 ```
 
 ## Custom Triton kernels
@@ -45,8 +45,8 @@ CE on fp32 logits; entropy & rewind re-read them CE + lse + entropy from fp16 lo
 | `rmsnorm_fwd_kernel` | [solution/kernels/rmsnorm.py](solution/kernels/rmsnorm.py) | residual add + Qwen2RMSNorm (pow, mean, rsqrt, 2 muls) + the fp16 casts of each consumer; writes the new residual, the fp32 output (for LoRA dropout) and up to 3 fp16 copies; keeps only input + `rstd` for backward |
 | `rmsnorm_bwd_kernel` | same | autograd's ~10 backward ops; sums the grads of all consumers in fp32 as autograd does |
 | `qk_rope_kernel` | [solution/kernels/rope.py](solution/kernels/rope.py) | peft's `result.clone() + lora`, `apply_rotary_pos_emb` in fp32 and SDPA's fp16 cast, for q and k; same kernel with `inverse=1` is the backward. Bitwise equal to the reference |
-| `ce_fwd_kernel` | [solution/kernels/cross_entropy.py](solution/kernels/cross_entropy.py) | `ForCausalLMLoss` (fp32 upcast + log-softmax), TRL's `entropy_from_logits` and Soup's per-row CE: one online pass over each fp16 row gives loss, log-sum-exp and entropy |
-| `ce_bwd_kernel` | same | log-softmax/NLL backward and the fp32→fp16 cast: `softmax − onehot` from fp16 logits + saved lse |
+| `ce_fwd_kernel` | [solution/kernels/cross_entropy.py](solution/kernels/cross_entropy.py) | `ForCausalLMLoss` (fp32 upcast + log-softmax), TRL's entropy and accuracy passes and Soup's per-row CE: one online pass over each fp16 row gives loss, log-sum-exp, entropy and argmax |
+| `ce_bwd_kernel` | same | log-softmax/NLL backward and the fp32→fp16 cast: `softmax − onehot` from fp16 logits + saved lse, written in place over the logits |
 | `nf4_dequant_kernel` | [solution/kernels/nf4.py](solution/kernels/nf4.py) | bitsandbytes' double-quant absmax decode + NF4 decode to fp32 + autocast's fp16 cast: one pass to fp16 |
 | `cast_fp16_kernel` | [solution/kernels/cast.py](solution/kernels/cast.py) | autocast's fp16 copy of the fp32 tied embedding for lm_head (recast for backward instead of kept) |
 
@@ -62,9 +62,13 @@ count as ours, and our kernels were checked against `check_rules.py`'s similarit
   above ([qwen2.py](solution/patches/qwen2.py));
 - `bitsandbytes.matmul_4bit` — dequant with our kernel + `F.linear`, backward `grad @ W`
   ([bnb.py](solution/patches/bnb.py));
-- `trl…entropy_from_logits`, `soup_cli…rewind_hf.row_losses`, `accelerate…convert_to_fp32` — the
-  metrics take the per-token entropy / loss computed by the CE kernel for exactly the registered
-  logits tensor, and accelerate leaves that one tensor fp16 ([metrics.py](solution/patches/metrics.py)).
+- `trl.SFTTrainer.compute_loss` — uses Soup 0.77.0's own path for a forward without logits
+  (#1693, `soup_cli.utils.stream_loss_chunk`): TRL's `entropy`, `mean_token_accuracy` and
+  `num_tokens` are logged by Soup's `_log_trl_metrics` (TRL's formulas) from the CE kernel's
+  per-token entropy and argmax, and the rewind recorder takes each row's loss from
+  `trainer._soup_chunked_step`. The logits are then not returned at all, so nobody upcasts or
+  copies them, and the CE backward writes its gradient into their buffer
+  ([metrics.py](solution/patches/metrics.py)). Only libraries the rules name are patched.
 
 Each fast path checks its preconditions (CUDA, fp16 autocast, frozen fp32 norms, one vanilla LoRA
 adapter, no hooks, no KV cache, …) and otherwise calls the original. Nothing about the task
@@ -79,9 +83,9 @@ optimizer, schedule, Soup settings and outputs (`rewind.jsonl`, entropy, accurac
 |---|---|---|
 | RMSNorm fwd/bwd, with/without residual add | Qwen2RMSNorm in fp32 + autograd | fp32 ≤ 2e-6, fp16 ≤ 1 ulp, dx ≤ 1e-4 |
 | RoPE + LoRA add, fwd/bwd, shared and per-row positions | `apply_rotary_pos_emb` + `.half()` | bitwise equal |
-| Cross-entropy, sum/mean reduction, padding, prompt masking | `ForCausalLMLoss`, TRL entropy, Soup row losses | loss ≤ 1e-5 rel., entropy ≤ 1e-4, grad ≤ 2 ulp |
+| Cross-entropy, sum/mean reduction, padding, prompt masking, in-place grad | `ForCausalLMLoss`, TRL entropy, `argmax`, Soup row losses | loss ≤ 1e-5 rel., entropy ≤ 1e-4, argmax equal, grad ≤ 2 ulp |
 | NF4 dequant | reference decoding; bitsandbytes `dequantize_4bit` (GPU) | bitwise equal (CPU); GPU: pending T4 |
-| Whole training step, tiny Qwen2 + LoRA (4-bit on GPU) | original transformers/peft/bnb | loss rel. 1.6e-6, LoRA grads rel. ≤ 1.4e-3 |
+| Whole training step through the patched `SFTTrainer.compute_loss`, tiny Qwen2 + LoRA (4-bit on GPU) | original transformers/peft/bnb, fp32 logits as accelerate gives them, TRL formulas, Soup `row_losses` | loss rel. 1.6e-6; entropy, token counts, rewind counts equal; LoRA grads rel. ≤ 1.4e-3 |
 | Soup's 79 regression tests with `apply()` | — | 79 passed (CPU, Python 3.12, pinned stack) |
 
 Real shapes (4 x 512 x 151,936 logits, 12/2 heads x 128, hidden 1536) run in the GPU variant
@@ -137,7 +141,10 @@ _link pending_
   Other cases (bf16 GPUs, DoRA, gradient checkpointing, generation) run the original code.
 - Triton compile time counts in the measured wall time (7 kernels + the example's 2).
 - The MLP's gate/up activations (2 x fp16 [tokens, 8960] per layer) are the largest remaining
-  memory; TRL's accuracy still makes one fp16 copy of the logits.
+  memory.
+- `trl.SFTTrainer.compute_loss` is replaced for the plain training case (no liger, prompt tuning,
+  aux loss, label smoothing or custom loss; those run TRL's original). The metric columns it
+  logs are Soup's own no-logits path, so they follow Soup 0.77.0 / TRL 0.29.1 exactly.
 - The k gradient is summed over GQA groups in fp16 (by `repeat_kv`'s backward) before the
   inverse rotation, one rounding more than base Soup (fp32); v and q are unchanged.
 

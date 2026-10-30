@@ -55,9 +55,10 @@ harness/check_rules.py       10 checks (runs/checks.json); harness/score.py: rat
 | `Qwen2RMSNorm.forward` (class) | final norm and fallback paths on the norm kernel |
 | `Qwen2ForCausalLM.forward` (class) | fp16 lm_head without a kept weight copy, fused cross-entropy |
 | `bitsandbytes.matmul_4bit` | NF4 dequant kernel for fp16 training batches |
-| `trl.trainer.sft_trainer.entropy_from_logits` | entropy from the cross-entropy kernel |
-| `soup_cli.trainer.rewind_hf.row_losses` | per-row losses from the cross-entropy kernel |
-| `accelerate.utils.operations.convert_to_fp32` | skip the fp32 copy of exactly the registered logits |
+| `trl.SFTTrainer.compute_loss` | Soup's own no-logits path (#1693): TRL metrics via `stream_loss_chunk._log_trl_metrics`, rewind rows via `trainer._soup_chunked_step`, fed by the CE kernel; logits never returned |
+
+Not patched: accelerate (not in the rules' list of patchable libraries). Its fp32 conversion of
+the outputs has nothing to convert because the fast path returns no logits.
 
 Every patch checks for the training case it was written for (CUDA, fp16 autocast, frozen
 fp32 norms, single vanilla LoRA adapter, no hooks, no KV cache, ...) and otherwise calls the

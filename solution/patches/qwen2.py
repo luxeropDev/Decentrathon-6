@@ -20,8 +20,9 @@ autograd sums them in base Soup. Anything unexpected (eval, no fp16 autocast, KV
 LoRA variants, other module types) runs the original forward.
 
 `Qwen2ForCausalLM.forward`, in training with labels, casts the frozen fp32 tied embedding to
-fp16 for the lm_head matmul without keeping the copy, computes the loss with the fused
-cross-entropy kernel and registers its per-token loss and entropy for the metrics (metrics.py).
+fp16 for the lm_head matmul without keeping the copy and computes the loss with the fused
+cross-entropy kernel. Inside the trainer's compute_loss it hands the kernel's per-token loss,
+entropy and argmax to the metrics and returns no logits (metrics.py).
 """
 
 import torch
@@ -234,10 +235,16 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
                          position_ids=position_ids, past_key_values=past_key_values,
                          inputs_embeds=inputs_embeds, use_cache=use_cache, **kwargs)
     logits = Fp16LMHead.apply(outputs.last_hidden_state, self.lm_head.weight)
-    loss, token_loss, entropy = causal_lm_cross_entropy(
+    ignore_index = kwargs.get("ignore_index", -100)
+    # Inside the trainer's compute_loss (metrics.capture) the metrics come from the kernel and
+    # nobody reads the logits again: they are not returned and their buffer takes the gradient.
+    withhold = metrics.capturing()
+    loss, token_loss, entropy, argmax = causal_lm_cross_entropy(
         logits, labels, num_items_in_batch=kwargs.get("num_items_in_batch"),
-        ignore_index=kwargs.get("ignore_index", -100))
-    metrics.register(logits, token_loss, entropy)
+        ignore_index=ignore_index, inplace_grad=withhold)
+    if withhold:
+        metrics.record(metrics.make_step(token_loss, entropy, argmax, labels, ignore_index))
+        logits = None
     return CausalLMOutputWithPast(loss=loss, logits=logits, past_key_values=outputs.past_key_values,
                                   hidden_states=outputs.hidden_states,
                                   attentions=outputs.attentions)
