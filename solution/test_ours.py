@@ -94,8 +94,12 @@ def test_rmsnorm_matches_qwen2(shape, with_delta):
     report("rmsnorm dx", dx, x.grad)
     torch.testing.assert_close(dx, x.grad, rtol=1e-4, atol=1e-4)
     if with_delta:
+        # the fp16 gradient of the sub-block output is the kernel's fp32 dx rounded once (as
+        # autograd's cast does in base Soup), and as close to the reference as dx plus half an
+        # fp16 ulp; an ulp count alone is meaningless where dx cancels to ~0
         assert ddelta.dtype == torch.float16
-        assert fp16_ulps(ddelta, x.grad.half()).max() <= 2
+        assert torch.equal(ddelta, dx.half())
+        torch.testing.assert_close(ddelta.float(), x.grad, rtol=1e-3, atol=1e-4)
 
 
 # ---------------------------------------------------------------- RoPE

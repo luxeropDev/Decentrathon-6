@@ -17,8 +17,10 @@ print(f"speedup x{ratios.get('speedup')}   memory ratio x{ratios.get('memory_rat
 for run in result["runs"].get("solution", []):
     m = run["metrics"]
     own = m.get("own_kernel_ms", {})
-    share = sum(own.values()) / (1000 * m["timed_loop_s"]) if m.get("timed_loop_s") else 0
-    print(f"{run['run']}: own kernels {100 * share:.1f}% of steps 3+; ms per kernel {own}")
+    counted = sum(ms for name, ms in own.items() if not name.startswith("example_"))
+    share = counted / (1000 * m["timed_loop_s"]) if m.get("timed_loop_s") else 0
+    print(f"{run['run']}: own kernels (without the example's) {100 * share:.1f}% of steps 3+; "
+          f"ms per kernel {own}")
     print(f"  launches {m.get('triton_launches')}  torch reserved peak {m.get('torch_max_reserved_mib')} MiB")
 checks = runs / "checks.json"
 if checks.exists():

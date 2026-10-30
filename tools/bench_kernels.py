@@ -135,7 +135,7 @@ def bench_cross_entropy():
         loss.backward()
 
     def ours():
-        loss, _tok, _ent = causal_lm_cross_entropy(logits, labels, n)
+        loss = causal_lm_cross_entropy(logits, labels, n)[0]
         loss.backward()
 
     def check():
