@@ -55,11 +55,16 @@ def build_model(tmp_path):
     return model.to(DEVICE).train()
 
 
-def make_batch():
+def make_batch(left=False):
     torch.manual_seed(1)
     input_ids = torch.randint(0, 1000, (3, 40), device=DEVICE)
     attention_mask = torch.ones_like(input_ids)
-    attention_mask[1, -7:] = 0  # right padding, as TRL's collator does
+    if left:
+        attention_mask[1, :7] = 0
+        attention_mask[2, :25] = 0
+    else:
+        attention_mask[1, -7:] = 0  # right padding, as TRL's collator does
+        attention_mask[2, -25:] = 0
     labels = input_ids.clone()
     labels[:, :11] = -100       # the prompt is not supervised
     labels[attention_mask == 0] = -100
@@ -152,15 +157,18 @@ def our_step(model, batch):
     return loss.detach().float(), metrics, rows, lora_grads(model)
 
 
-def test_patched_step_matches_original(tmp_path, monkeypatch):
+@pytest.mark.parametrize("packed,left", [(False, False), (True, False), (True, True)],
+                         ids=["padded", "packed-right", "packed-left"])
+def test_patched_step_matches_original(tmp_path, monkeypatch, packed, left):
     pytest.importorskip("trl")
     pytest.importorskip("soup_cli")
     import solution
+    from solution.patches import packed as packed_module
     from solution.patches import qwen2
 
     solution.apply()
     model = build_model(tmp_path)
-    batch = make_batch()
+    batch = make_batch(left)
 
     calls = {"norm": 0}
     real_norm = qwen2.fused_add_rmsnorm
@@ -184,8 +192,21 @@ def test_patched_step_matches_original(tmp_path, monkeypatch):
     with monkeypatch.context() as m:
         m.setattr(qwen2, "DEVICES", ("cuda", "cpu"))
         m.setattr(qwen2, "fused_add_rmsnorm", counting_norm)
+        m.setattr(packed_module, "fused_add_rmsnorm", counting_norm)
+        m.setattr(qwen2, "PACKED", packed)
+        used = []
+        real_packed_loss = packed_module.packed_loss
+
+        def watched_packed_loss(*args):
+            out = real_packed_loss(*args)
+            used.append(out is not None)
+            return out
+
+        m.setattr(packed_module, "packed_loss", watched_packed_loss)
         ours = our_step(model, batch)
     assert calls["norm"] == 2 * 2 + 1, "the decoder fast path did not run"
+    # left padding (not what TRL's collator makes) falls back to the padded path
+    assert any(used) == (packed and not left), used
 
     loss_tol, grad_tol = (1e-4, 2e-2) if ON_GPU else (5e-3, 5e-2)
     print(f"\nloss ours {ours[0].item():.6f} base {ref[0].item():.6f}")

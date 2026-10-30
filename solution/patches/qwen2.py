@@ -187,6 +187,7 @@ def _rmsnorm_forward(self, hidden_states):
     return ORIGINALS["Qwen2RMSNorm.forward"](self, hidden_states)
 
 
+PACKED = True  # training forward on the real tokens only (packed.py)
 HEAD_CHUNKS = 8  # vocabulary slices of the lm_head: 151,936 / 8 = 18,992 rows, 58 MB in fp16
 
 
@@ -253,6 +254,19 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
             use_cache=use_cache, logits_to_keep=logits_to_keep, **kwargs)
     from transformers.modeling_outputs import CausalLMOutputWithPast
 
+    withhold = metrics.capturing()
+    if withhold and PACKED:
+        from .packed import packed_loss
+
+        result = packed_loss(self, input_ids, attention_mask, position_ids, labels,
+                             dict(kwargs, past_key_values=past_key_values,
+                                  inputs_embeds=inputs_embeds, use_cache=use_cache))
+        if result is not None:
+            loss, token_loss, entropy, argmax = result
+            metrics.record(metrics.make_step(token_loss, entropy, argmax, labels,
+                                             kwargs.get("ignore_index", -100)))
+            return CausalLMOutputWithPast(loss=loss, logits=None)
+
     outputs = self.model(input_ids=input_ids, attention_mask=attention_mask,
                          position_ids=position_ids, past_key_values=past_key_values,
                          inputs_embeds=inputs_embeds, use_cache=use_cache, **kwargs)
@@ -260,7 +274,6 @@ def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=N
     ignore_index = kwargs.get("ignore_index", -100)
     # Inside the trainer's compute_loss (metrics.capture) the metrics come from the kernel and
     # nobody reads the logits again: they are not returned and their buffer takes the gradient.
-    withhold = metrics.capturing()
     loss, token_loss, entropy, argmax = causal_lm_cross_entropy(
         logits, labels, num_items_in_batch=kwargs.get("num_items_in_batch"),
         ignore_index=ignore_index, inplace_grad=withhold)
