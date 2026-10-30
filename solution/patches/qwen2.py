@@ -33,6 +33,7 @@ from ..kernels.cross_entropy import causal_lm_cross_entropy
 from ..kernels.rmsnorm import fused_add_rmsnorm
 from ..kernels.rope import qk_rope
 from ..swiglu import swiglu
+from ..warmup import wait as warmup_done
 from . import metrics
 from .storage import Fp16StorageLinear, compact_tied_embedding
 
@@ -134,6 +135,7 @@ def _layer_plan(layer, hidden_states, past_key_values, position_embeddings, kwar
 
 def _layer_forward(self, hidden_states, attention_mask=None, position_ids=None,
                    past_key_values=None, use_cache=False, position_embeddings=None, **kwargs):
+    warmup_done()
     kinds = _layer_plan(self, hidden_states, past_key_values, position_embeddings, kwargs)
     if kinds is None:
         return ORIGINALS["Qwen2DecoderLayer.forward"](
@@ -181,6 +183,7 @@ def _layer_forward(self, hidden_states, attention_mask=None, position_ids=None,
 
 
 def _rmsnorm_forward(self, hidden_states):
+    warmup_done()
     weight = self.weight
     if _on_device(hidden_states) and hidden_states.dtype == torch.float32 and \
             weight.dtype == torch.float32 and not weight.requires_grad:
@@ -260,6 +263,7 @@ def _head_fast(model, labels, logits_to_keep, kwargs):
 def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=None,
                        past_key_values=None, inputs_embeds=None, labels=None, use_cache=None,
                        logits_to_keep=0, **kwargs):
+    warmup_done()
     if not _head_fast(self, labels, logits_to_keep, kwargs):
         return ORIGINALS["Qwen2ForCausalLM.forward"](
             self, input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids,

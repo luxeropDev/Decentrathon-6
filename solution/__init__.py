@@ -20,6 +20,7 @@ ours.
 
 import logging
 
+from . import warmup
 from .patches import install
 from .swiglu import patch_qwen2_mlp
 
@@ -32,5 +33,6 @@ def apply():
         return list(_installed)
     patch_qwen2_mlp()  # the example, for the paths that fall back to Qwen2MLP.forward
     _installed.extend(["Qwen2MLP.forward (example)"] + install())
+    warmup.start()  # compile our kernels while Soup imports and loads the model
     print("[solution] patched: " + ", ".join(_installed), flush=True)
     return list(_installed)

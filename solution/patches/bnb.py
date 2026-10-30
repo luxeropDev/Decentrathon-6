@@ -12,6 +12,7 @@ goes to the original function.
 import torch
 
 from ..kernels.nf4 import can_dequantize, dequantize_nf4
+from ..warmup import wait as warmup_done
 
 MIN_ROWS = 8  # below this bitsandbytes uses its fused GEMV kernel; leave those to it
 
@@ -48,6 +49,7 @@ def install():
     original = bitsandbytes.matmul_4bit
 
     def matmul_4bit(A, B, quant_state, out=None, bias=None):
+        warmup_done()
         if _ours(A, B, quant_state, out, bias):
             return NF4Linear.apply(A, B, quant_state, bias)
         return original(A, B, quant_state, out=out, bias=bias)
