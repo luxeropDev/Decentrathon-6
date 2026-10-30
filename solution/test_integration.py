@@ -88,9 +88,11 @@ class StandInTrainer:
         from types import SimpleNamespace
 
         self.args = SimpleNamespace(use_liger_kernel=False, average_tokens_across_devices=False)
+        # the loss is backpropagated as `loss * 1024`, as a GradScaler at scale 1024 does
+        scaler = SimpleNamespace(is_enabled=lambda: True, get_scale=lambda: 1024.0)
         self.accelerator = SimpleNamespace(gather_for_metrics=lambda x: x,
                                            unwrap_model=lambda m: m, parallelism_config=None,
-                                           num_processes=1)
+                                           num_processes=1, scaler=scaler)
         self.label_smoother = self.compute_loss_func = None
         self.model_accepts_loss_kwargs = True
         self.num_virtual_tokens, self.aux_loss_enabled = 0, False
@@ -157,9 +159,10 @@ def our_step(model, batch):
     return loss.detach().float(), metrics, rows, lora_grads(model)
 
 
-@pytest.mark.parametrize("packed,left", [(False, False), (True, False), (True, True)],
-                         ids=["padded", "packed-right", "packed-left"])
-def test_patched_step_matches_original(tmp_path, monkeypatch, packed, left):
+@pytest.mark.parametrize("packed,left,fused", [(False, False, False), (True, False, False),
+                                               (True, False, True), (True, True, True)],
+                         ids=["padded", "packed-right", "packed-right-fused-head", "packed-left"])
+def test_patched_step_matches_original(tmp_path, monkeypatch, packed, left, fused):
     pytest.importorskip("trl")
     pytest.importorskip("soup_cli")
     import solution
@@ -194,6 +197,7 @@ def test_patched_step_matches_original(tmp_path, monkeypatch, packed, left):
         m.setattr(qwen2, "fused_add_rmsnorm", counting_norm)
         m.setattr(packed_module, "fused_add_rmsnorm", counting_norm)
         m.setattr(qwen2, "PACKED", packed)
+        m.setattr(qwen2, "FUSED_HEAD", fused)
         used = []
         real_packed_loss = packed_module.packed_loss
 

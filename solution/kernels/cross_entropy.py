@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .cast import to_fp16
+
 FWD_BLOCK, BWD_BLOCK = 4096, 4096
 NUM_WARPS = 8
 
@@ -119,6 +121,79 @@ class FusedCausalLMCrossEntropy(torch.autograd.Function):
             ce_bwd_kernel[(n_rows,)](flat, labels, lse, scale, grad, n_cols, ctx.ignore_index,
                                      BLOCK=BWD_BLOCK, num_warps=NUM_WARPS)
         return grad.view(ctx.shape), None, None, None, None
+
+
+HEAD_ROWS = 256  # tokens per lm_head chunk: 256 x 151,936 fp16 logits = 78 MB at a time
+
+
+class FusedHeadCrossEntropy(torch.autograd.Function):
+    """lm_head matmul + cross-entropy without the [tokens, vocab] logits, forward and backward in
+    one pass over token chunks (the idea of Wijmans et al., "Cut Your Losses in Large-Vocabulary
+    Language Models", 2024, done here with cuBLAS GEMMs and our CE kernels).
+
+    For every chunk of HEAD_ROWS tokens: logits = h16 @ W16^T (the fp16 GEMM base Soup runs under
+    autocast), `ce_fwd_kernel` (loss, lse, entropy, argmax), and for the supervised tokens only
+    `ce_bwd_kernel` in place, giving fp16((softmax - onehot) * g), then grad_h16 = G @ W16 (fp16,
+    the GEMM of base Soup's backward). g = grad_loss / denom is the gradient base Soup's CE
+    backward applies; its grad_loss is the GradScaler's scale (`scaler.scale(loss).backward()`),
+    known before the backward, so `expected_grad` passes it in. The backward multiplies the stored
+    fp16 rows by grad_loss / expected_grad, exactly 1.0 when the expectation held (then every
+    value equals base Soup's); otherwise the result is still the right gradient, rounded at
+    another scale. Unsupervised tokens (prompt, last position) get only the forward: their
+    gradient is zero, so their rows of the backward GEMM are skipped.
+    """
+
+    @staticmethod
+    def forward(ctx, hidden, weight, shift_labels, denom, ignore_index, expected_grad):
+        n_rows, n_cols = hidden.shape[0], weight.shape[0]
+        device = hidden.device
+        labels = shift_labels.reshape(-1).contiguous()
+        if denom is None:
+            denom = (labels != ignore_index).sum()
+        supervised = labels != ignore_index
+        # supervised rows first: the chunks of the backward GEMM hold no zero rows
+        order = torch.argsort((~supervised).to(torch.int8), stable=True)
+        n_sup = int(supervised.sum())  # host sync: chunk bounds
+        h16 = to_fp16_rows(hidden, order)
+        lab = labels.index_select(0, order)
+        token_loss = torch.empty(n_rows, dtype=torch.float32, device=device)
+        lse = torch.empty_like(token_loss)
+        entropy = torch.empty_like(token_loss)
+        argmax = torch.empty(n_rows, dtype=torch.int32, device=device)
+        grad16 = torch.zeros((n_rows, hidden.shape[1]), dtype=torch.float16, device=device)
+        g = (expected_grad / denom).to(torch.float32).reshape(1)
+        bounds = list(range(0, n_sup, HEAD_ROWS)) + list(range(n_sup, n_rows, HEAD_ROWS))
+        ends = bounds[1:] + [n_rows]
+        for lo, hi in zip(bounds, ends):
+            logits = torch.mm(h16[lo:hi], weight.t())
+            ce_fwd_kernel[(hi - lo,)](logits, lab[lo:hi], token_loss[lo:hi], lse[lo:hi],
+                                      entropy[lo:hi], argmax[lo:hi], n_cols, ignore_index,
+                                      BLOCK=FWD_BLOCK, num_warps=NUM_WARPS)
+            if lo < n_sup:
+                ce_bwd_kernel[(hi - lo,)](logits, lab[lo:hi], lse[lo:hi], g, logits, n_cols,
+                                          ignore_index, BLOCK=BWD_BLOCK, num_warps=NUM_WARPS)
+                torch.mm(logits, weight, out=grad16[lo:hi])
+            del logits
+        loss = token_loss.sum() / denom
+        inverse = torch.empty_like(order)
+        inverse[order] = torch.arange(n_rows, device=device)
+        ctx.save_for_backward(grad16, inverse, expected_grad)
+        ctx.hidden_dtype = hidden.dtype
+        outs = [t.index_select(0, inverse) for t in (token_loss, entropy, argmax)]
+        ctx.mark_non_differentiable(*outs)
+        return (loss, *outs)
+
+    @staticmethod
+    def backward(ctx, grad_loss, *_unused):
+        grad16, inverse, expected_grad = ctx.saved_tensors
+        ratio = (grad_loss / expected_grad).to(torch.float32)
+        grad = grad16.index_select(0, inverse).float() * ratio
+        return grad.to(ctx.hidden_dtype), None, None, None, None, None
+
+
+def to_fp16_rows(x, order):
+    """fp16 copy of the rows `order` of x (round to nearest even, as Tensor.half())."""
+    return to_fp16(x.index_select(0, order))
 
 
 def causal_lm_cross_entropy(logits, labels, num_items_in_batch=None, ignore_index=-100,

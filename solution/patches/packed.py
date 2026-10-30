@@ -23,11 +23,11 @@ window, other attention implementations) returns None and the padded path runs.
 import torch
 from torch import nn
 
-from ..kernels.cross_entropy import FusedCausalLMCrossEntropy
+from ..kernels.cross_entropy import FusedCausalLMCrossEntropy, FusedHeadCrossEntropy
 from ..kernels.rmsnorm import fused_add_rmsnorm
 from ..kernels.rope import qk_rope
 from ..swiglu import swiglu
-from . import qwen2
+from . import metrics, qwen2
 from .storage import Fp16StorageEmbedding
 
 
@@ -209,12 +209,18 @@ def packed_loss(model, input_ids, attention_mask, position_ids, labels, kwargs):
     hidden = fused_add_rmsnorm(hidden, None, norm.weight, norm.variance_epsilon)[0]
 
     ignore_index = kwargs.get("ignore_index", -100)
-    logits = qwen2.Fp16LMHead.apply(hidden, model.lm_head.weight)
+    weight = model.lm_head.weight
     shift = torch.nn.functional.pad(labels, (0, 1), value=ignore_index)[..., 1:]
-    shift = packing.gather(shift.to(logits.device))
+    shift = packing.gather(shift.to(hidden.device))
     denom = kwargs.get("num_items_in_batch")
     if torch.is_tensor(denom):
-        denom = denom.to(logits.device)
-    loss, token_loss, entropy, argmax = FusedCausalLMCrossEntropy.apply(
-        logits, shift, denom, ignore_index, True)
+        denom = denom.to(hidden.device)
+    expected = metrics.expected_grad()
+    if qwen2.FUSED_HEAD and weight.dtype == torch.float16 and expected is not None:
+        loss, token_loss, entropy, argmax = FusedHeadCrossEntropy.apply(
+            hidden, weight, shift, denom, ignore_index, expected)
+    else:
+        logits = qwen2.Fp16LMHead.apply(hidden, weight)
+        loss, token_loss, entropy, argmax = FusedCausalLMCrossEntropy.apply(
+            logits, shift, denom, ignore_index, True)
     return loss, packing.scatter(token_loss), packing.scatter(entropy), packing.scatter(argmax)

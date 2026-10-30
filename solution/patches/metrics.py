@@ -23,21 +23,39 @@ import contextlib
 import torch
 
 _capture = None  # list receiving the step of the forward running inside `capture()`
+_expected = None  # the gradient the loss of that forward will receive in backward
 
 
 @contextlib.contextmanager
-def capture():
+def capture(expected_grad=None):
     """While active, Qwen2ForCausalLM's fast path records its step here and returns no logits."""
-    global _capture
-    previous, _capture = _capture, []
+    global _capture, _expected
+    previous = _capture, _expected
+    _capture, _expected = [], expected_grad
     try:
         yield _capture
     finally:
-        _capture = previous
+        _capture, _expected = previous
 
 
 def capturing():
     return _capture is not None
+
+
+def expected_grad():
+    """A 0-dim fp32 tensor: d(backward root)/d(loss) of the step being captured, or None."""
+    return _expected
+
+
+def _loss_grad(trainer, device):
+    """What `accelerator.backward(loss)` hands the loss: the GradScaler's current scale under fp16
+    (`scaler.scale(loss).backward()`), 1 without a scaler. Only a hint for FusedHeadCrossEntropy,
+    which stays correct (if not bit-identical) when it does not hold."""
+    scaler = getattr(getattr(trainer, "accelerator", None), "scaler", None)
+    value = 1.0
+    if scaler is not None and getattr(scaler, "is_enabled", lambda: False)():
+        value = float(scaler.get_scale())
+    return torch.full((), value, dtype=torch.float32, device=device)
 
 
 def make_step(token_loss, entropy, argmax, labels, ignore_index=-100):
@@ -99,7 +117,8 @@ def install():
         # as TRL's compute_loss does before it delegates
         inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
-        with capture() as steps:
+        device = inputs["labels"].device
+        with capture(_loss_grad(self, device)) as steps:
             loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True,
                                                  num_items_in_batch=num_items_in_batch)
         logits = getattr(outputs, "logits", None)

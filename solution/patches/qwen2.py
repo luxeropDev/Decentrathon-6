@@ -190,6 +190,7 @@ def _rmsnorm_forward(self, hidden_states):
 
 PACKED = True  # training forward on the real tokens only (packed.py)
 COMPACT_EMBEDDING = True  # tied fp32 embedding stored in fp16 when exact (storage.py)
+FUSED_HEAD = True  # lm_head + cross-entropy in token chunks, no logits tensor (packed path)
 HEAD_CHUNKS = 8  # vocabulary slices of the lm_head: 151,936 / 8 = 18,992 rows, 58 MB in fp16
 
 
