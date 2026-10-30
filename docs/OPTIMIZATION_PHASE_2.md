@@ -1,0 +1,124 @@
+# Optimization phase 2
+
+Branch `optimization-phase-2`, started from `612bb32` (validated code `07de768`: x1.218 speed,
+x2.234 memory). Every number below was measured on a Kaggle **Tesla T4** (GPU T4 x2 session, the
+harness uses GPU 0) and read from the notebook output; nothing is estimated unless the row says
+"estimate". Base and solution are always compared within one session.
+
+Tools added for this phase:
+
+- `tools/profile_phase2.py`: runs `harness/_train.py` (base or solution) three times under
+  different instruments: a wall-clock timeline (20 ms stack sampler, phase marks, every Triton
+  compile, per-step tokens / time / peak memory, nvidia-smi timeline), a CUDA memory snapshot
+  of the step peak (`torch.cuda.memory._record_memory_history`), and torch.profiler kernel
+  tables by category.
+- `tools/analyze_phase2.py`: compact text views of those reports.
+- `tools/run_variants.py`: several commits (git worktrees) against one base run in one session.
+- `tools/probe_attention.py`: GQA attention variants on the GPU.
+
+## 1. Deep profile (commit `93bebbf` = code of `07de768`, T4, seed 1, public rows)
+
+### Where the wall time goes
+
+| Phase (s from child start) | Base | Solution `07de768` |
+|---|---|---|
+| imports, CLI, data, tokenizer (until `from_pretrained`) | 12.1 | 12.2 |
+| 4-bit model load | 2.3 | 2.3 |
+| PEFT / prepare / trainer init | 3.5 | 3.4 |
+| step 0 (compile, cuBLAS / CUDA module init) | 1.3 | **6.4** |
+| steps 1–63 | 52.5 | 34.1 |
+| save adapter | 0.2 | 0.2 |
+| process start + exit outside the marks | 3.6 | 3.7 |
+| **`soup train` wall** | **75.5** | **62.9** |
+
+- ~22 s of every run is not training. `importlib.metadata.packages_distributions()` alone takes
+  ~4.3 s (called at import by both transformers and trl, ~2.1 s each, scanning every package of the
+  Kaggle image).
+- Our step 0 is 5.1 s longer than base's: 9 Triton compiles (2.4 s measured inside
+  `JITFunction._do_compile`) plus their launchers / module loads.
+
+### Tokens: 42% of the work is padding
+
+TRL's collator pads each batch to its longest row. Measured over the 64 steps: **52,890 real
+tokens of 91,856 processed (57.6%)**; 33,608 tokens are supervised. The largest batch has
+**1,427 real tokens** (vs 2,048 padded); 27 of 64 batches are padded to the full 512.
+
+### GPU time per step (torch.profiler, steps 5–8)
+
+| Category | Base ms/step | Solution ms/step |
+|---|---|---|
+| GEMM (cuBLAS, fp16 tensor cores) | 369.1 | **408.4** (73%) |
+| element-wise | 255.1 | 21.7 |
+| copies / casts | 177.6 | 15.1 |
+| bnb NF4 dequant / our `nf4_dequant_kernel` | 34.8 | 30.9 |
+| attention (cutlass mem-efficient fwd 17.4 + bwd 43.6) | (in other) | 61.0 |
+| example SwiGLU | – | 27.7 |
+| our RMSNorm / cast / CE / RoPE | – | 19.5 / 15.4 / 10.5 / 3.7 |
+| optimizer | 1.0 | 1.0 |
+| **total** | **927** | **562** |
+
+The GEMMs run at ~27 TFLOPS (≈11 TFLOP per step on 1,815 padded tokens on average), close to
+what a 70 W T4 sustains: the remaining speed has to come from doing less work (padding), not from
+faster GEMMs. CPU side: ~1,800 kernel launches and ~24 host syncs per step; the GPU stays busy.
+
+### Memory at the peak of a step (allocator trace, peak 6,114 MiB at step 3)
+
+| Owner | MiB | What |
+|---|---|---|
+| `bnb.py` NF4Linear forward | 1,961 | gate / up outputs kept by SwiGLU for backward (2 x [2048, 8960] fp16 x 28) |
+| `prepare_model_for_kbit_training` | 891 | tied embedding / lm_head upcast to fp32 |
+| bitsandbytes `Params4bit` | 625 | NF4 weights + absmax |
+| `Qwen2ForCausalLM` fast path | 594 | logits [2048, 151,936] fp16 (gradient written in place) |
+| peft LoRA (`_project`) | 344 | fp16 lora_A inputs kept for the LoRA weight gradient |
+| `repeat_kv` | 336 | K and V repeated to 12 heads, kept by SDPA |
+| RMSNorm forward | 336 | fp32 mid-layer residual kept for the norm backward |
+| decoder layer output | 336 | fp32 residual stream (next layer's norm input) |
+| SDPA | 227 | q, output, log-sum-exp |
+| RoPE | 168 | fp16 rotated q |
+| dropout | 162 | LoRA dropout masks |
+| cast slice / LoRA / Adam / misc | ~120 | |
+
+Activations: ~22.6 fp16 [tokens, 1536] units per token and layer ≈ **68 KB per token per
+layer**, 1.9 MB per token for the 28 layers. nvidia-smi peak = PyTorch reserved (6,278) + ~143
+MiB context; reserved − allocated ≈ 150 MiB (fragmentation is small with expandable segments).
+
+Base peak (13,373 MiB): fp32 projection outputs of bitsandbytes (3,920), SiLU (1,960),
+fp32 CE copies (1,187), fp32 embedding (891), SDPA (731), dequant buffers (625), ...
+
+### Triton kernels (registers / spills)
+
+From the compiled kernels' metadata: no kernel spills; `cast_fp16_kernel` 128 registers,
+`ce_fwd_kernel` 64, `ce_bwd_kernel` 42; all kernels compile in 0.06–0.25 s except the first
+(1.3 s, Triton's own initialization).
+
+## 2. Ranked opportunities (from the profile)
+
+| # | Opportunity | VRAM | Speed | Complexity | Correctness risk | Rule risk |
+|---|---|---|---|---|---|---|
+| 1 | Remove padding inside the batch (packed decoder, per-row causal attention) | −25 to −30% of activations at the peak (1,427 vs 2,048 tokens) | −40% of GEMM / element-wise work | medium | low if the dropout masks stay the same | none (explicitly allowed) |
+| 2 | Recompute layers in backward under an activation budget | up to −2.4 GB | +0–30% of the steps that exceed the budget | low (torch.utils.checkpoint, RNG preserved) | low | none (allowed, time counts) |
+| 3 | Store the tied embedding in fp16 (its values are exactly fp16) | −467 MB | −15 ms/step cast | low | none if verified bit-exact at runtime | low |
+| 4 | Fused chunked lm_head + CE, no logits tensor | −logits (594 MB at 2,048 tokens) | ±0; backward GEMM only on supervised rows (−37% of it) | medium | low (gradient formed with the scaler's scale, checked in backward) | none |
+| 5 | Overlap Triton compiles with Soup's startup (background thread) | 0 | up to −5 s of wall | low | none | low |
+| 6 | Keep K/V un-repeated for the attention backward | −195 MB at 1,427 tokens | +0.6 ms/layer (probe) | medium | low | none |
+| 7 | LoRA branch saving a bitmask + fp16 input only | −1 to −2 units/token/layer (~110 MB) | ±0 | medium | low | none |
+| 8 | Own varlen causal flash attention (Triton, GQA) | −K/V copies, no per-row loop | attention 61 → ~25 ms/step (estimate) | high | medium | none |
+| 9 | Fuse NF4 dequant into the GEMM | −28 MB | −31 ms/step at best, but a Triton GEMM on sm75 risks being slower than cuBLAS | high | medium | none |
+| 10 | Second `packages_distributions()` scan (trl import) | 0 | −2 s wall | low | none | medium (needs a stdlib memo) |
+
+## 3. Experiments
+
+All runs: `tools/run_variants.py` (one base run, then each commit with `--only solution`), GPU
+tests (`pytest solution`) in each worktree, Kaggle T4, public rows, seed 1.
+
+### Session 1 (base 75.1 s / 14,345 MiB / loop 53.16 s / eval 2.04962)
+
+| Commit | Change | GPU tests | Wall s | Peak MiB | Loop s | Eval loss | Own share | Speed | Memory |
+|---|---|---|---|---|---|---|---|---|---|
+| `07de768` | previous best | – | 61.76 | 6,421 | 39.79 | 2.04964 | 19.3% | x1.216 | x2.234 |
+| `d421540` | E11 packed decoder | 32 passed | 53.14 | 5,087 | 31.12 | 2.04965 | 21.2% | x1.413 | x2.820 |
+| `6226a5e` | E11 + E12 fp16 embedding | 32 passed | 52.44 | 4,587 | 30.45 | 2.04968 | 18.1% | x1.432 | x3.127 |
+
+- E11: median step 0.377 s (was 0.537 s); torch max allocated 4,719 MiB.
+- E12: exactly −500 MiB of peak (the fp32 embedding becomes fp16, the per-step cast disappears:
+  `cast_fp16_kernel` 968 → 3 ms); median step 0.362 s.
