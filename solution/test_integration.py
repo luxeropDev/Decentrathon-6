@@ -207,6 +207,12 @@ def test_patched_step_matches_original(tmp_path, monkeypatch, packed, left):
     assert calls["norm"] == 2 * 2 + 1, "the decoder fast path did not run"
     # left padding (not what TRL's collator makes) falls back to the padded path
     assert any(used) == (packed and not left), used
+    from solution.patches.storage import Fp16StorageEmbedding, Fp16StorageLinear
+
+    inner = model.get_base_model()
+    assert type(inner.lm_head) is Fp16StorageLinear and inner.lm_head.weight.dtype == torch.float16
+    assert type(inner.model.embed_tokens) is Fp16StorageEmbedding
+    assert inner.model.embed_tokens.weight is inner.lm_head.weight
 
     loss_tol, grad_tol = (1e-4, 2e-2) if ON_GPU else (5e-3, 5e-2)
     print(f"\nloss ours {ours[0].item():.6f} base {ref[0].item():.6f}")

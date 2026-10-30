@@ -28,6 +28,7 @@ from ..kernels.rmsnorm import fused_add_rmsnorm
 from ..kernels.rope import qk_rope
 from ..swiglu import swiglu
 from . import qwen2
+from .storage import Fp16StorageEmbedding
 
 
 class KeepMask(torch.autograd.Function):
@@ -159,7 +160,7 @@ def _plan(model, input_ids, attention_mask, kwargs):
             any(t != "full_attention" for t in config.layer_types[:config.num_hidden_layers]):
         return None
     embed = inner.embed_tokens
-    if type(embed) is not nn.Embedding or embed.weight.requires_grad or \
+    if type(embed) not in (nn.Embedding, Fp16StorageEmbedding) or embed.weight.requires_grad or \
             not qwen2._no_hooks(inner, embed, inner.norm, inner.rotary_emb) or \
             inner.norm.weight.dtype != torch.float32 or inner.norm.weight.requires_grad:
         return None

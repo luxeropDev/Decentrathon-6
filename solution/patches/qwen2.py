@@ -34,6 +34,7 @@ from ..kernels.rmsnorm import fused_add_rmsnorm
 from ..kernels.rope import qk_rope
 from ..swiglu import swiglu
 from . import metrics
+from .storage import Fp16StorageLinear, compact_tied_embedding
 
 ORIGINALS = {}
 _TYPES = {}
@@ -188,6 +189,7 @@ def _rmsnorm_forward(self, hidden_states):
 
 
 PACKED = True  # training forward on the real tokens only (packed.py)
+COMPACT_EMBEDDING = True  # tied fp32 embedding stored in fp16 when exact (storage.py)
 HEAD_CHUNKS = 8  # vocabulary slices of the lm_head: 151,936 / 8 = 18,992 rows, 58 MB in fp16
 
 
@@ -205,6 +207,8 @@ class Fp16LMHead(torch.autograd.Function):
         ctx.hidden_dtype = hidden.dtype
         h16 = to_fp16(hidden).reshape(-1, hidden.shape[-1])
         vocab = weight.shape[0]
+        if weight.dtype == torch.float16:  # stored in fp16 (storage.py): one GEMM, as autocast
+            return torch.mm(h16, weight.t()).view(*hidden.shape[:-1], vocab)
         logits = torch.empty((h16.shape[0], vocab), dtype=torch.float16, device=hidden.device)
         for lo, hi in _slices(vocab):
             torch.mm(h16, to_fp16(weight[lo:hi]).t(), out=logits[:, lo:hi])
@@ -214,10 +218,13 @@ class Fp16LMHead(torch.autograd.Function):
     def backward(ctx, grad_logits):
         (weight,) = ctx.saved_tensors
         g = grad_logits.to(torch.float16).reshape(-1, weight.shape[0])
-        grad_hidden = torch.zeros((g.shape[0], weight.shape[1]), dtype=torch.float32,
-                                  device=g.device)
-        for lo, hi in _slices(weight.shape[0]):
-            grad_hidden += torch.mm(g[:, lo:hi], to_fp16(weight[lo:hi]))
+        if weight.dtype == torch.float16:
+            grad_hidden = torch.mm(g, weight)
+        else:
+            grad_hidden = torch.zeros((g.shape[0], weight.shape[1]), dtype=torch.float32,
+                                      device=g.device)
+            for lo, hi in _slices(weight.shape[0]):
+                grad_hidden += torch.mm(g[:, lo:hi], to_fp16(weight[lo:hi]))
         return grad_hidden.view(*grad_logits.shape[:-1], -1).to(ctx.hidden_dtype), None
 
 
@@ -237,11 +244,16 @@ def _head_fast(model, labels, logits_to_keep, kwargs):
     if "shift_labels" in kwargs or kwargs.get("return_dict") is False or \
             not getattr(model.config, "return_dict", True):
         return False
-    if type(head) is not nn.Linear or head.bias is not None or not _no_hooks(head):
+    if type(head) not in (nn.Linear, Fp16StorageLinear) or head.bias is not None or \
+            not _no_hooks(head) or head.weight.requires_grad:
         return False
-    if head.weight.dtype != torch.float32 or head.weight.requires_grad:
+    if head.weight.dtype != (torch.float16 if type(head) is Fp16StorageLinear else torch.float32):
         return False
-    return model.loss_function is ForCausalLMLoss
+    if model.loss_function is not ForCausalLMLoss:
+        return False
+    if COMPACT_EMBEDDING:
+        compact_tied_embedding(model)
+    return True
 
 
 def _causal_lm_forward(self, input_ids=None, attention_mask=None, position_ids=None,
