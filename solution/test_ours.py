@@ -309,3 +309,26 @@ def test_cast_matches_half():
 
     x = torch.randn(1000, 77, device=DEVICE) * 1e4
     assert torch.equal(to_fp16(x), x.half())
+
+
+# ---------------------------------------------------------------- lm_head
+
+@pytest.mark.parametrize("shape", [(4, 512, 1536, 151936)] if ON_GPU else [(2, 7, 64, 1003)])
+def test_lm_head_matches_autocast_linear(shape):
+    from solution.patches.qwen2 import Fp16LMHead
+
+    batch, seq, hidden, vocab = shape
+    torch.manual_seed(0)
+    h = torch.randn(batch, seq, hidden, device=DEVICE, requires_grad=True)
+    w = torch.randn(vocab, hidden, device=DEVICE) * 0.02
+    out = Fp16LMHead.apply(h, w)
+    ref = torch.nn.functional.linear(h.half(), w.half())  # what autocast computes in base Soup
+    report("lm_head logits", out, ref)
+    torch.testing.assert_close(out.float(), ref.float(), rtol=2e-3, atol=2e-3)
+    g = torch.randn_like(out)
+    out.backward(g)
+    mine = h.grad.clone()
+    h.grad = None
+    ref.backward(g)
+    report("lm_head grad", mine, h.grad)
+    torch.testing.assert_close(mine, h.grad, rtol=1e-2, atol=1e-2 * h.grad.abs().max().item())

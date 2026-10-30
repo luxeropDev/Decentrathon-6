@@ -187,21 +187,43 @@ def _rmsnorm_forward(self, hidden_states):
     return ORIGINALS["Qwen2RMSNorm.forward"](self, hidden_states)
 
 
+HEAD_CHUNKS = 8  # vocabulary slices of the lm_head: 151,936 / 8 = 18,992 rows, 58 MB in fp16
+
+
 class Fp16LMHead(torch.autograd.Function):
-    """F.linear(hidden.half(), weight.half()) for a frozen fp32 weight, without keeping the fp16
-    weight copy between forward and backward (it is cast again for the backward matmul)."""
+    """F.linear(hidden.half(), weight.half()) for a frozen fp32 weight, one vocabulary slice of
+    the weight at a time: each slice is cast to fp16 right before its matmul and dropped after,
+    in forward and again in backward, so at most 1/HEAD_CHUNKS of the fp16 weight copy (instead of
+    all 467 MB of it) exists next to the logits at the peak of the step. The forward writes each
+    slice's logits straight into its columns of the output; the backward sums the slices'
+    contributions to the hidden-state gradient in fp32."""
 
     @staticmethod
     def forward(ctx, hidden, weight):
         ctx.save_for_backward(weight)
         ctx.hidden_dtype = hidden.dtype
-        return torch.nn.functional.linear(to_fp16(hidden), to_fp16(weight))
+        h16 = to_fp16(hidden).reshape(-1, hidden.shape[-1])
+        vocab = weight.shape[0]
+        logits = torch.empty((h16.shape[0], vocab), dtype=torch.float16, device=hidden.device)
+        for lo, hi in _slices(vocab):
+            torch.mm(h16, to_fp16(weight[lo:hi]).t(), out=logits[:, lo:hi])
+        return logits.view(*hidden.shape[:-1], vocab)
 
     @staticmethod
     def backward(ctx, grad_logits):
         (weight,) = ctx.saved_tensors
-        grad_hidden = grad_logits.to(torch.float16).matmul(to_fp16(weight))
-        return grad_hidden.to(ctx.hidden_dtype), None
+        g = grad_logits.to(torch.float16).reshape(-1, weight.shape[0])
+        grad_hidden = torch.zeros((g.shape[0], weight.shape[1]), dtype=torch.float32,
+                                  device=g.device)
+        for lo, hi in _slices(weight.shape[0]):
+            grad_hidden += torch.mm(g[:, lo:hi], to_fp16(weight[lo:hi]))
+        return grad_hidden.view(*grad_logits.shape[:-1], -1).to(ctx.hidden_dtype), None
+
+
+def _slices(vocab):
+    step = -(-vocab // HEAD_CHUNKS)
+    step += -step % 16  # keep every slice 16-row aligned
+    return [(lo, min(lo + step, vocab)) for lo in range(0, vocab, step)]
 
 
 def _head_fast(model, labels, logits_to_keep, kwargs):
