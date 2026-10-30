@@ -22,6 +22,7 @@ window, other attention implementations) returns None and the padded path runs.
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from ..kernels.cross_entropy import FusedCausalLMCrossEntropy, FusedHeadCrossEntropy
 from ..kernels.rmsnorm import fused_add_rmsnorm
@@ -145,6 +146,26 @@ def _layer(layer, hidden, cos, sin, kinds, packing):
     return residual + mlp.down_proj(swiglu(mlp.gate_proj(xg), mlp.up_proj(xu)))
 
 
+ACT_BUDGET_MIB = 1100  # activations kept for backward by the decoder layers, at most
+
+
+def _layers_to_recompute(config, n_layers, n_tokens):
+    """How many decoder layers keep only their input (and run their forward again in backward)
+    so that the activations all layers keep for backward stay under ACT_BUDGET_MIB.
+
+    Bytes kept per token by one layer of this path: fp32 residual inputs of the two norms (2 x 4H),
+    LoRA dropout keep-mask + fp16 lora_A input (3H per adapted projection, q and v), SDPA's q,
+    repeated k / v and output (4 x 2H), the SwiGLU inputs gate and up (2 x 2I); a recomputed layer
+    keeps its fp32 input (4H). The peak of the run comes from the step with the most real tokens,
+    so short batches recompute nothing and long ones only what the budget needs."""
+    h, i = config.hidden_size, config.intermediate_size
+    full, kept = 22 * h + 4 * i, 4 * h
+    excess = n_tokens * n_layers * full - ACT_BUDGET_MIB * 2**20
+    if excess <= 0:
+        return 0
+    return min(n_layers, -(-excess // (n_tokens * (full - kept))))
+
+
 def _plan(model, input_ids, attention_mask, kwargs):
     """Per-layer projection kinds when the packed path applies, else None."""
     inner = model.model
@@ -203,8 +224,13 @@ def packed_loss(model, input_ids, attention_mask, position_ids, labels, kwargs):
     ids = packing.gather(input_ids)
     hidden = inner.embed_tokens(ids)
     cos, sin = inner.rotary_emb(hidden[None], packing.gather(position_ids)[None])
-    for layer, kinds in zip(inner.layers, plans):
-        hidden = _layer(layer, hidden, cos, sin, kinds, packing)
+    recompute = _layers_to_recompute(inner.config, len(plans), packing.n)
+    for i, (layer, kinds) in enumerate(zip(inner.layers, plans)):
+        if i < recompute and torch.is_grad_enabled():
+            hidden = checkpoint(_layer, layer, hidden, cos, sin, kinds, packing,
+                                use_reentrant=False, preserve_rng_state=True)
+        else:
+            hidden = _layer(layer, hidden, cos, sin, kinds, packing)
     norm = inner.norm
     hidden = fused_add_rmsnorm(hidden, None, norm.weight, norm.variance_epsilon)[0]
 
