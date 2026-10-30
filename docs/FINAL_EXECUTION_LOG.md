@@ -42,3 +42,17 @@ the repo).
 
 **Not run yet.** The built-in browser is not signed in to Kaggle or GitHub, and no Chrome is
 connected. No GPU number in this repository is measured.
+
+## 2026-10-30: Kaggle access and the source repository
+
+- Kaggle notebook `ryskeldyaslan/notebookca3dbffdac`: session on **GPU T4 x2**, `nvidia-smi`
+  shows two Tesla T4; internet on.
+- `BAITC-Hacks/hack-88c7b2ca-without-testing-function` (team repo, private): branch `solution`
+  pushed at `4ab605c` over SSH; Kaggle could not clone it (first no secret, then a secret value
+  that was not a token -> HTTP 401, then a valid token without access to the repo -> HTTP 404).
+  Kaggle versions 1 and 2 "failed" for exactly this reason: the first cell stops with
+  `SystemExit` when `git clone` fails. No code of the solution ran.
+- Source of truth moved to `luxeropDev/Decentrathon-6` (private, default branch `main`, which was
+  created at `4ab605c`). The Kaggle token sees its metadata (HTTP 200) but not its contents
+  (`GET /commits/main` -> 403 "Resource not accessible by personal access token"): the token
+  lacks the Contents: Read-only permission. **No GPU test or measurement has run yet.**
