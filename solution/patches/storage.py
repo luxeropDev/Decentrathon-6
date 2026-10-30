@@ -19,6 +19,8 @@ from torch.nn import functional as F
 
 from ..kernels.cast import to_fp16
 
+CHECK_ROWS = 8192  # rows per block of the bit-exact check: 8,192 x 1536 fp32 = 50 MB
+
 
 class Fp16StorageEmbedding(nn.Embedding):
     def forward(self, input):
@@ -50,8 +52,12 @@ def compact_tied_embedding(model):
         return False
     with torch.no_grad():
         w16 = to_fp16(weight)
-        if not torch.equal(w16.float(), weight):
-            return False
+        # bit-exact check in row blocks: a full fp32 copy of w16 (891 MB) next to the fp32 weight
+        # and w16 was the peak of the whole run
+        rows = CHECK_ROWS
+        for lo in range(0, weight.shape[0], rows):
+            if not torch.equal(w16[lo:lo + rows].float(), weight[lo:lo + rows]):
+                return False
         weight.data = w16
     head.__class__ = Fp16StorageLinear
     embed.__class__ = Fp16StorageEmbedding
