@@ -1,0 +1,44 @@
+# Final execution log
+
+What was actually run, where, and with what result. Times in UTC.
+
+## 2026-10-30: local verification (no GPU on this machine)
+
+Environment: Linux, no CUDA device; Python 3.12.x venv with the pinned stack (torch 2.11.0+cpu,
+triton 3.6.0, soup-cli 0.77.0, transformers 5.16.1, peft 0.20.0, trl 0.29.1,
+bitsandbytes 0.50.2, accelerate 1.14.0). Triton kernels run in the interpreter
+(`TRITON_INTERPRET=1`; the local interpreter needed a one-line numpy-2 fix in the venv, not in
+the repo).
+
+| Check | Result |
+|---|---|
+| `TRITON_INTERPRET=1 pytest solution -q` | 14 passed, 13 skipped (GPU-only: real shapes, bitsandbytes) |
+| `SOUP_APPLY_SOLUTION=1 pytest tests -q` (Soup regression tests) | 79 passed |
+| `check_rules.source_kernels` (static part of checks 2–3) | 7 own kernels, no lookalikes (max similarity 0.48), no banned imports |
+| Patched libraries | transformers (Qwen2 classes), bitsandbytes (`matmul_4bit`), trl (`SFTTrainer.compute_loss`) — all named in the rules |
+
+### Fixes in this round
+
+- **Rule compliance:** the first version patched `accelerate.utils.operations.convert_to_fp32`
+  (accelerate is not in the rules' list of patchable libraries). Replaced by Soup's own
+  no-logits path (`soup_cli.utils.stream_loss_chunk`, #1693) driven from a patch of
+  `trl.SFTTrainer.compute_loss`; the model's fast path returns no logits, so accelerate has
+  nothing to convert. Commit `5c5e5d3`.
+- The CE kernel now also returns the argmax (TRL's accuracy) and writes its gradient in place.
+- Triton recompiles: unused outputs now get fp16 dummy pointers so every call site shares one
+  compiled kernel; a bitsandbytes layer whose compute dtype became fp32 no longer disables
+  the fast path.
+
+## Git
+
+| | |
+|---|---|
+| Local branch | `solution` (`5c5e5d3`, on top of the starter kit `c7c2fcd`) |
+| Backup | `~/Desktop/decentrathon-solution-backup.bundle` (all refs before changing remotes) |
+| Remotes | `origin` = team repo, `upstream` = starter kit |
+| Push to the team repo | **blocked**: the repository is private and this machine has no GitHub credentials |
+
+## Kaggle T4
+
+**Not run yet.** The built-in browser is not signed in to Kaggle or GitHub, and no Chrome is
+connected. No GPU number in this repository is measured.
