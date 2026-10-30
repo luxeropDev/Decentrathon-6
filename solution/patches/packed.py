@@ -146,7 +146,7 @@ def _layer(layer, hidden, cos, sin, kinds, packing):
     return residual + mlp.down_proj(swiglu(mlp.gate_proj(xg), mlp.up_proj(xu)))
 
 
-ACT_BUDGET_MIB = 1100  # activations kept for backward by the decoder layers, at most
+ACT_BUDGET_MIB = 1600  # activations kept for backward by the decoder layers, at most
 
 
 def _layers_to_recompute(config, n_layers, n_tokens):
