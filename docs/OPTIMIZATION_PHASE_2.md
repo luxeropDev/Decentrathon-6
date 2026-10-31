@@ -146,3 +146,75 @@ the LoRA dropout masks (timing-dependent). Fixed in E16b (`0927915`): determinis
 
 Below a 1,600 MiB budget the peak no longer follows the layer activations (3,523 at 1,100): the
 extra recomputation only costs time. Candidate: `d757f72`.
+
+### Official protocol on `d757f72` (budget 1600 / head 512, before E17)
+
+`run_task.py --repeats 2`: base 76.78 / 81.11 s (median 78.94 s), ours 51.18 / 52.39 s (median
+51.78 s); peak 14,345 → 3,549 MiB; eval loss 2.0497 → 2.04964 (−0.003 %); **speedup x1.524,
+memory x4.042**; 64 steps 56.88 → 28.63 s. check_rules 1–9 PASS (own kernels 13.9 %, loss curve
+first step ≤ 0.03 %, mean 0.01 %), 10 run separately: 79 passed; GPU tests 34 passed.
+
+The memory snapshot of that commit put the allocator peak (3,110 MiB) at **setup**, not training:
+`storage.compact_tied_embedding` compared `w16.float()` with the fp32 weight, a full 891 MiB fp32
+copy next to the fp32 weight and its fp16 copy. E17 (`54bf977`) checks in 8,192-row blocks.
+
+### Session 4 (E17; base 90.72 s / 14,345 MiB / loop 56.65 s / eval 2.04962 — a slow session)
+
+| Commit | ACT_BUDGET_MIB | Wall s | Peak MiB | Loop s | Eval loss | Own share | Speed | Memory | Median step |
+|---|---|---|---|---|---|---|---|---|---|
+| `183112b` | none | 56.08 | 4,327 | 31.81 | 2.04964 | 15.6% | x1.618 | x3.315 | 0.447 |
+| `e71874e` | 1600 | 57.03 | 3,309 | 32.72 | 2.04965 | 15.9% | x1.591 | x4.335 | 0.436 |
+| `e3ece01` | 1100 | 58.88 | 2,903 | 34.40 | 2.04965 | 15.7% | x1.541 | x4.941 | 0.482 |
+| `b1cc796` | 700 | 62.75 | 2,371 | 38.51 | 2.04962 | 15.5% | x1.446 | x6.050 | 0.530 |
+
+GPU tests on E17: 34 passed. With the setup peak gone, the peak follows the activation budget.
+Allocator peak of `e3ece01` (2,382 MiB traced) is in training, in the fused head's forward: NF4
+weights 625, fp16 embedding 448, gate/up outputs of the kept layers 510, checkpoint inputs 174,
+logits chunk 156, LoRA inputs 92, repeat_kv 87, norms 87, ...
+
+Versions: A = `07de768` (validated baseline), B (best memory) = `b1cc796`, C (best combination)
+= `e3ece01`.
+
+### Official protocol on C = `e3ece01` (E17, budget 1100, head 512) — all 10 checks PASS
+
+`run_task.py --repeats 2` (base, sol, sol, base; a slow Kaggle session): base 81.34 / 86.35 s
+(median 83.84 s), ours 59.22 / 57.52 s (median 58.37 s); peak 14,345 → **2,903 MiB**; eval loss
+2.04965 → 2.04965 (+0.000 %); **speedup x1.436, memory x4.941**; 64 steps 61.14 → 34.55 s.
+`check_rules.py`: ALL 10 PASS — own kernels 12.4 % (lowest of 2 runs), loss curve first step ≤ 0.03 %
+and mean 0.01 %, time x0.696 / memory x0.202 of the base, 79 Soup tests passed. GPU tests: 34 passed.
+
+### Session 5 (base 77.98 s / 14,345 MiB / loop 55.32 s / eval 2.04964)
+
+| Commit | Change | Wall s | Peak MiB | Eval loss | Speed | Memory | Median step |
+|---|---|---|---|---|---|---|---|
+| `e3ece01` | C (E17, 1100 / 512) | 58.43 | 2,903 | 2.04965 | x1.335 | x4.941 | 0.488 |
+| `e10898b` | + E18 empty_cache after the embedding cast | 58.38 | 2,943 | 2.04966 | x1.336 | x4.874 | 0.491 |
+| `56dfc33` | + E18, HEAD_ROWS 256 | 58.88 | 2,763 | 2.04965 | x1.324 | x5.192 | 0.501 |
+| `82e0048` | + E18, budget 700 | 62.55 | 2,351 | 2.04966 | x1.247 | x6.102 | 0.536 |
+
+E18 does not lower the peak (dropped). At budget 1100 the peak sits in the fused head: a 256-row
+chunk takes 180 MiB off it for +0.45 s.
+
+### Session 6 (base 78.53 s / 14,345 MiB / loop 55.61 s / eval 2.04965)
+
+| Commit | Budget / HEAD_ROWS | Wall s | Peak MiB | Eval loss | Speed | Memory | Median step |
+|---|---|---|---|---|---|---|---|
+| `e3ece01` | C, 1100 / 512 | 59.24 | 2,903 | 2.04961 | x1.326 | x4.941 | 0.491 |
+| `bba395e` | C2, 1100 / 256 | 59.59 | 2,743 | 2.04962 | x1.318 | x5.230 | 0.497 |
+| `ef8cd85` | C3, 1100 / 128 | 59.67 | 2,723 | 2.04965 | x1.316 | x5.268 | 0.506 |
+| `367177c` | B2, 700 / 256 | 62.50 | 2,371 | 2.04964 | x1.256 | x6.050 | 0.541 |
+
+GPU tests on C2: 34 passed. Candidate C becomes C2 (`bba395e`).
+
+### Official protocol on C2 = `bba395e` (E17, budget 1100, head 256) — all 10 checks PASS
+
+`run_task.py --repeats 2` (base, sol, sol, base): base 83.3 / 86.09 s (median 84.69 s), ours
+58.03 / 58.22 s (median 58.12 s); peak 14,345 → **2,743 MiB**; eval loss 2.04967 → 2.04966
+(-0.000 %); **speedup x1.457, memory x5.230**; 64 steps 62.24 → 34.1 s.
+`check_rules.py`: ALL 10 PASS — own kernels 12.5 % (lowest of 2 runs; 12.6 % / 12.5 %), loss curve
+first step ≤ 0.03 % and mean 0.01 %, time x0.686 / memory x0.191 of the base, 79 Soup tests passed.
+GPU tests: 34 passed.
+
+Final versions: A = `07de768` (validated baseline, main `612bb32`); B (best memory) = `367177c`
+(budget 700 / head 256, x6.05 in comparative runs, not run through the official protocol);
+C (winner, best combination) = `bba395e` (official: x1.457 speed, x5.230 memory, all 10 checks).
