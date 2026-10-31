@@ -194,3 +194,14 @@ and mean 0.01 %, time x0.696 / memory x0.202 of the base, 79 Soup tests passed. 
 
 E18 does not lower the peak (dropped). At budget 1100 the peak sits in the fused head: a 256-row
 chunk takes 180 MiB off it for +0.45 s.
+
+### Session 6 (base 78.53 s / 14,345 MiB / loop 55.61 s / eval 2.04965)
+
+| Commit | Budget / HEAD_ROWS | Wall s | Peak MiB | Eval loss | Speed | Memory | Median step |
+|---|---|---|---|---|---|---|---|
+| `e3ece01` | C, 1100 / 512 | 59.24 | 2,903 | 2.04961 | x1.326 | x4.941 | 0.491 |
+| `bba395e` | C2, 1100 / 256 | 59.59 | 2,743 | 2.04962 | x1.318 | x5.230 | 0.497 |
+| `ef8cd85` | C3, 1100 / 128 | 59.67 | 2,723 | 2.04965 | x1.316 | x5.268 | 0.506 |
+| `367177c` | B2, 700 / 256 | 62.50 | 2,371 | 2.04964 | x1.256 | x6.050 | 0.541 |
+
+GPU tests on C2: 34 passed. Candidate C becomes C2 (`bba395e`).
