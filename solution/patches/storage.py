@@ -59,6 +59,12 @@ def compact_tied_embedding(model):
             if not torch.equal(w16[lo:lo + rows].float(), weight[lo:lo + rows]):
                 return False
         weight.data = w16
+    # The fp32 weight (891 MB) is free now; hand the allocator's cached blocks back once, as
+    # prepare_model_for_kbit_training does after its own casts, so training does not carve its
+    # tensors out of that region (it showed up as ~350 MB of reserved-but-unallocated memory
+    # at the training peak).
+    if weight.is_cuda:
+        torch.cuda.empty_cache()
     head.__class__ = Fp16StorageLinear
     embed.__class__ = Fp16StorageEmbedding
     return True
