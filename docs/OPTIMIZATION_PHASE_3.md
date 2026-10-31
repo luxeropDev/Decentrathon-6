@@ -113,3 +113,23 @@ the rounds above (−1.7 s, −432 MiB).
   error on a second backward; the CPU test mode is a neutral `OFFLOAD_CPU` setting.
 - Verified OK: stream ordering of both copy directions, RowAttention argument order / strides /
   GQA gradient sum, native_dropout equivalence and RNG offset, hook range, no-grad paths.
+
+## Session P3-1, round 3: P3.1 (review fixes) against the official candidate
+
+| Variant | Commit | Wall s | Start-up s | Loop s | Median step s | Peak MiB | torch alloc / reserved MiB | Eval loss | Own share | Speed | Memory |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| base | – | 76.67 | 23.23 | 53.44 | 0.8488 | 14,345 | 13,373 / 14,202 | 2.04966 | – | 1 | 1 |
+| P3 b400 (official candidate) | `ae8cb0c` | 53.81 | 22.94 | 30.87 | 0.4027 | 2,311 | 2,057 / 2,142 | 2.04967 | 18.1% | x1.425 | x6.207 |
+| P3.1 b400 | `415545f` | 55.51 | 23.25 | 32.26 | 0.4112 | 2,311 | 2,057 / 2,142 | 2.04967 | 17.5% | x1.381 | x6.207 |
+| P3.1 b700 | `0c219a9` | 53.71 | 22.51 | 31.20 | 0.4123 | 2,327 | 2,057 / 2,158 | 2.04966 | 17.1% | x1.427 | x6.165 |
+
+GPU tests in the `415545f` worktree: `pytest solution` 40 passed, Soup tests 79 passed.
+
+- M1 works where the in-flight layers mattered: budget 700 went from 2,469 MiB (`5f48221`) to
+  2,327 MiB at the same speed.
+- At budget 400 it changes nothing in memory (the allocator peak stays at 2,057 MiB, so that floor
+  is set elsewhere, not by the kept activations) and this one run was 1.7 s slower (the forced
+  retire waits on the host for the last copies; one run, not confirmed).
+- Decision: the officially verified `ae8cb0c` stays the candidate. P3.1's fixes are safety
+  guards (version check, clean CPU switch); `0c219a9` (P3.1, budget 700) is an equal alternative
+  that would need its own official run.
