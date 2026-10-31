@@ -83,3 +83,33 @@ Both rounds, C2 → P3 budget 400: 55.91 / 56.01 s → 54.32 / 54.21 s (−1.7 s
 formula the two are about even (1 s ≈ 100–200 MiB depending on the best team's ratios), and
 ties go to memory, so the candidate for the official protocol is **`ae8cb0c` (budget 400)**, with
 `5f48221` (budget 700) as the alternative.
+
+## Official protocol on `ae8cb0c` (P3, offload, budget 400) — all 10 checks PASS
+
+Same Kaggle session, fresh clone at `ae8cb0c`, `harness/run_task.py --repeats 2` (base, solution,
+solution, base) then `harness/check_rules.py` and `harness/score.py`:
+
+| | Base Soup | P3 b400 | Ratio |
+|---|---|---|---|
+| `soup train` median of 2 | 81.33 s (78.9 / 83.73; the first derived from the median) | **54.73 s** (≈54.1 / 55.36) | **x1.486** |
+| Peak VRAM (nvidia-smi) | 14,345 MiB | **2,311 MiB** | **x6.207** |
+| 64 steps | 58.32 s | 32.41 s | x1.80 |
+| Eval loss | 2.04964 | 2.04963 | −0.000 % |
+| Own kernels (check 4, lowest run) | | 13.9 % | ≥ 5 % |
+| `check_rules.py` | | **ALL CHECKS PASSED** (79 Soup tests in check 10) | |
+
+Against C2's official run (x1.457 / x5.230, another session): +2.0 % speed ratio and +18.7 %
+memory ratio. The two official runs are in different sessions; the same-session comparisons are
+the rounds above (−1.7 s, −432 MiB).
+
+## Code review of `ae8cb0c` (independent reviewer agent): ACCEPT WITH FIXES, no blocker
+
+- M1: the last two offloaded layers' GPU tensors stayed alive through the rest of the decoder
+  forward (≈ 2 layers of activations, not in the budget). Fixed in P3.1 `d7e44d3`.
+- M2: saved-tensor hooks bypass autograd's in-place version check; P3.1 checks the version
+  counter of every offloaded tensor before its copy. The current graph has no in-place write to a
+  saved tensor (reviewed), so `ae8cb0c`'s results are unaffected.
+- Minor, fixed in P3.1: top offloaded layer loaded before prefetching the one below; explicit
+  error on a second backward; the CPU test mode is a neutral `OFFLOAD_CPU` setting.
+- Verified OK: stream ordering of both copy directions, RowAttention argument order / strides /
+  GQA gradient sum, native_dropout equivalence and RNG offset, hook range, no-grad paths.
