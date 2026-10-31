@@ -1,14 +1,12 @@
 # Submission: <team name>
 
 ## Links
-- Repository, final commit: _pending — the repository the hackathon platform created for the team
-  is `BAITC-Hacks/hack-88c7b2ca-without-testing-function`; development happened in
-  `luxeropDev/Decentrathon-6`. Final solution code: commit
-  `ae8cb0cbeba6c84c6b255cdff966c97561bb309c` (`solution/` of the submission commit is identical to it)._
-- Public Kaggle notebook, the saved version (`COMMIT` in it = `ae8cb0cbeba6c84c6b255cdff966c97561bb309c`;
-  the same link is in README): _pending_
-- Demo video (up to 3 minutes): _pending_
-- Presentation: _pending_
+- Repository, final commit:
+  https://github.com/BAITC-Hacks/hack-88c7b2ca-without-testing-function/commit/ae8cb0cbeba6c84c6b255cdff966c97561bb309c
+  (`main` of this platform repository carries this solution code; `solution/` is byte-identical).
+- Public Kaggle notebook, saved version (`COMMIT` = `ae8cb0cbeba6c84c6b255cdff966c97561bb309c`): **[TEAM: add link]**
+- Demo video (up to 3 minutes): **[TEAM: add link]**
+- Presentation: **[TEAM: add link]**
 
 ## Team (up to 4 people)
 | Name | Role | GitHub | Kaggle | Contact (captain) |
