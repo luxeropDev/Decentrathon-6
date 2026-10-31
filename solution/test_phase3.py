@@ -29,7 +29,7 @@ def test_row_attention_matches_sdpa(lens):
     q, k, v = _rows(lens)
     grad = torch.randn(sum(lens), 12 * d, device="cuda", dtype=torch.float16)
     results = []
-    for row_attention in (False, True):
+    for row_attention in (False, False, True):  # SDPA twice: its own run-to-run spread
         packed.ROW_ATTENTION = row_attention
         try:
             out = packed._attention(attn, q, k, v, packing)
@@ -37,8 +37,16 @@ def test_row_attention_matches_sdpa(lens):
             packed.ROW_ATTENTION = True
         dq, dk, dv = torch.autograd.grad(out, (q, k, v), grad)
         results.append((out, dq, dk, dv))
-    for ref, ours in zip(*results):
-        assert torch.equal(ref, ours)
+    ref, again, ours = results
+    assert torch.equal(ref[0], ours[0])  # the forward is deterministic: bit for bit
+    # the memory-efficient backward splits long rows over keys and adds the parts with atomics,
+    # so even SDPA against itself is not bitwise; ours must stay within that spread (or 1 ulp)
+    for name, r, a, o in zip("qkv", ref[1:], again[1:], ours[1:]):
+        spread = (r.float() - a.float()).abs().max().item()
+        err = (r.float() - o.float()).abs().max().item()
+        ulp = r.float().abs().max().item() * 2.0 ** -10
+        print(f"d{name}: SDPA spread {spread:.3e}, ours {err:.3e}")
+        assert err <= max(2 * spread, ulp), name
 
 
 def test_native_dropout_mask_matches_nn_dropout():
