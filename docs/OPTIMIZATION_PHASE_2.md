@@ -174,3 +174,11 @@ logits chunk 156, LoRA inputs 92, repeat_kv 87, norms 87, ...
 
 Versions: A = `07de768` (validated baseline), B (best memory) = `b1cc796`, C (best combination)
 = `e3ece01`.
+
+### Official protocol on C = `e3ece01` (E17, budget 1100, head 512) — all 10 checks PASS
+
+`run_task.py --repeats 2` (base, sol, sol, base; a slow Kaggle session): base 81.34 / 86.35 s
+(median 83.84 s), ours 59.22 / 57.52 s (median 58.37 s); peak 14,345 → **2,903 MiB**; eval loss
+2.04965 → 2.04965 (+0.000 %); **speedup x1.436, memory x4.941**; 64 steps 61.14 → 34.55 s.
+`check_rules.py`: ALL 10 PASS — own kernels 12.4 % (lowest of 2 runs), loss curve first step ≤ 0.03 %
+and mean 0.01 %, time x0.696 / memory x0.202 of the base, 79 Soup tests passed. GPU tests: 34 passed.
