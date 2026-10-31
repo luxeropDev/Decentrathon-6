@@ -213,7 +213,7 @@ def _layer(layer, hidden, cos, sin, kinds, packing):
     return residual + mlp.down_proj(swiglu(mlp.gate_proj(xg), mlp.up_proj(xu)))
 
 
-ACT_BUDGET_MIB = 1100  # activations kept for backward by the decoder layers, at most
+ACT_BUDGET_MIB = 0  # activations kept for backward by the decoder layers, at most
 ROW_ATTENTION = True  # RowAttention on CUDA (un-repeated k / v kept for backward)
 OFFLOAD = True  # over the budget, offload the lowest layers' activations to pinned host memory
 OFFLOAD_IN_FLIGHT = 2  # offloaded layers whose device -> host copies may still be running
