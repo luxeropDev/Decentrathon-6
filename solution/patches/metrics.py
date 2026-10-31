@@ -103,8 +103,31 @@ def _eligible(trainer, model, inputs):
             and hasattr(trainer, "_metrics"))
 
 
+@contextlib.contextmanager
+def _known_distributions():
+    """While trl is imported here: `importlib.metadata.packages_distributions()` returns the
+    mapping transformers computed at its own import a few seconds earlier in this process,
+    instead of scanning every installed package again (~2.1 s on the Kaggle image). Nothing is
+    installed in between, so trl gets the same mapping; the function is restored right after."""
+    import importlib.metadata
+    import sys
+
+    utils = sys.modules.get("transformers.utils.import_utils")
+    known = getattr(utils, "PACKAGE_DISTRIBUTION_MAPPING", None)
+    if "trl" in sys.modules or not isinstance(known, dict):
+        yield
+        return
+    original = importlib.metadata.packages_distributions
+    importlib.metadata.packages_distributions = lambda: {k: list(v) for k, v in known.items()}
+    try:
+        yield
+    finally:
+        importlib.metadata.packages_distributions = original
+
+
 def install():
-    import trl
+    with _known_distributions():
+        import trl
     from soup_cli.utils.stream_loss_chunk import STEP_ATTR, _log_trl_metrics
     from transformers import Trainer
 
