@@ -205,3 +205,16 @@ chunk takes 180 MiB off it for +0.45 s.
 | `367177c` | B2, 700 / 256 | 62.50 | 2,371 | 2.04964 | x1.256 | x6.050 | 0.541 |
 
 GPU tests on C2: 34 passed. Candidate C becomes C2 (`bba395e`).
+
+### Official protocol on C2 = `bba395e` (E17, budget 1100, head 256) — all 10 checks PASS
+
+`run_task.py --repeats 2` (base, sol, sol, base): base 83.3 / 86.09 s (median 84.69 s), ours
+58.03 / 58.22 s (median 58.12 s); peak 14,345 → **2,743 MiB**; eval loss 2.04967 → 2.04966
+(-0.000 %); **speedup x1.457, memory x5.230**; 64 steps 62.24 → 34.1 s.
+`check_rules.py`: ALL 10 PASS — own kernels 12.5 % (lowest of 2 runs; 12.6 % / 12.5 %), loss curve
+first step ≤ 0.03 % and mean 0.01 %, time x0.686 / memory x0.191 of the base, 79 Soup tests passed.
+GPU tests: 34 passed.
+
+Final versions: A = `07de768` (validated baseline, main `612bb32`); B (best memory) = `367177c`
+(budget 700 / head 256, x6.05 in comparative runs, not run through the official protocol);
+C (winner, best combination) = `bba395e` (official: x1.457 speed, x5.230 memory, all 10 checks).
