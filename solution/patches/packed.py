@@ -67,6 +67,7 @@ class Packing:
         self.lens, self.firsts = stats[0], stats[1]
         self.index = mask.reshape(-1).nonzero().squeeze(1)
         self.n = int(sum(self.lens))
+        self.ones = None  # the [B, L, H] fp32 ones the dropout masks are drawn on (CUDA)
 
     def gather(self, tensor):
         """[B, L, ...] -> [N, ...] (real tokens, row-major)."""
@@ -87,8 +88,16 @@ class Packing:
 def _dropout_keep(dropout, packing, hidden, device):
     """nn.Dropout of the padded [B, L, H] fp32 activation, reduced to the real rows' keep-mask.
     Dropping a tensor of ones of the same shape, dtype and device draws the same mask with the
-    same RNG offsets as dropping the activation itself."""
-    ones = torch.ones((packing.batch, packing.seq, hidden), dtype=torch.float32, device=device)
+    same RNG offsets as dropping the activation itself. On CUDA, nn.Dropout in training runs
+    aten::native_dropout (the fused kernel, for 0 < p < 1), which also returns that keep-mask:
+    called directly on one ones tensor per step, it gives the same mask from the same RNG draw
+    without the fill, the scaled output and the comparison."""
+    shape = (packing.batch, packing.seq, hidden)
+    if torch.device(device).type == "cuda" and 0.0 < dropout.p < 1.0:
+        if packing.ones is None or packing.ones.shape != shape:
+            packing.ones = torch.ones(shape, dtype=torch.float32, device=device)
+        return packing.gather(torch.native_dropout(packing.ones, dropout.p, True)[1])
+    ones = torch.ones(shape, dtype=torch.float32, device=device)
     return packing.gather(dropout(ones) != 0)
 
 
@@ -105,11 +114,69 @@ def _project(module, kind, x16, x32, packing):
     return module.base_layer(x16), lora * module.scaling[name]
 
 
+class RowAttention(torch.autograd.Function):
+    """Causal GQA attention of each packed row on its own tokens with the kernels SDPA runs on the
+    T4 (memory-efficient attention, aten._scaled_dot_product_efficient_attention), keeping for
+    backward q, the un-repeated k / v, the output and the log-sum-exp instead of SDPA's repeated
+    k / v. Backward repeats k / v again per row, calls the same backward kernel and sums the
+    repeated heads' gradients, as autograd does through repeat_kv's expand."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, lens, d, groups, scale):
+        ops = torch.ops.aten
+        out = torch.empty_like(q)
+        stats, start = [], 0
+        for length in lens:
+            qi, ki, vi = _row_views(q, k, v, start, length, d, groups)
+            o, lse, seed, offset = ops._scaled_dot_product_efficient_attention(
+                qi, ki, vi, None, True, 0.0, length > 1, scale=scale)
+            out[start:start + length].view(1, length, -1, d).copy_(o.transpose(1, 2))
+            stats += [lse, seed, offset]
+            start += length
+        ctx.save_for_backward(q, k, v, out, *stats)
+        ctx.meta = (lens, d, groups, scale)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        q, k, v, out, *stats = ctx.saved_tensors
+        lens, d, groups, scale = ctx.meta
+        grad = grad.contiguous()
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        start = 0
+        for i, length in enumerate(lens):
+            qi, ki, vi = _row_views(q, k, v, start, length, d, groups)
+            oi = out[start:start + length].view(1, length, -1, d).transpose(1, 2)
+            gi = grad[start:start + length].view(1, length, -1, d).transpose(1, 2)
+            lse, seed, offset = stats[3 * i:3 * i + 3]
+            gq, gk, gv, _ = torch.ops.aten._scaled_dot_product_efficient_attention_backward(
+                gi, qi, ki, vi, None, oi, lse, seed, offset, 0.0, [True, True, True, False],
+                length > 1, scale=scale)
+            dq[start:start + length].view(1, length, -1, d).copy_(gq.transpose(1, 2))
+            for full, part in ((dk, gk), (dv, gv)):
+                part = part.reshape(1, -1, groups, length, d).sum(2)  # repeat_kv's backward
+                full[start:start + length].view(1, length, -1, d).copy_(part.transpose(1, 2))
+            start += length
+        return dq, dk, dv, None, None, None, None
+
+
+def _row_views(q, k, v, start, length, d, groups):
+    from transformers.models.qwen2.modeling_qwen2 import repeat_kv
+
+    qi = q[start:start + length].view(1, length, -1, d).transpose(1, 2)
+    ki = repeat_kv(k[start:start + length].view(1, length, -1, d).transpose(1, 2), groups)
+    vi = repeat_kv(v[start:start + length].view(1, length, -1, d).transpose(1, 2), groups)
+    return qi, ki, vi
+
+
 def _attention(attn, q, k, v, packing):
     """Causal attention of each row on its own tokens. q: [N, nq * d], k / v: [N, nk * d] fp16."""
     from transformers.models.qwen2.modeling_qwen2 import repeat_kv
 
     d = attn.head_dim
+    if ROW_ATTENTION and q.is_cuda and all(t.is_contiguous() for t in (q, k, v)):
+        return RowAttention.apply(q, k, v, packing.lens, d, attn.num_key_value_groups,
+                                  attn.scaling)
     groups = attn.num_key_value_groups
     outs = []
     for start, length in packing.rows():
@@ -146,24 +213,186 @@ def _layer(layer, hidden, cos, sin, kinds, packing):
     return residual + mlp.down_proj(swiglu(mlp.gate_proj(xg), mlp.up_proj(xu)))
 
 
-ACT_BUDGET_MIB = 700  # activations kept for backward by the decoder layers, at most
+ACT_BUDGET_MIB = 400  # activations kept for backward by the decoder layers, at most
+ROW_ATTENTION = True  # RowAttention on CUDA (un-repeated k / v kept for backward)
+OFFLOAD = True  # over the budget, offload the lowest layers' activations to pinned host memory
+OFFLOAD_IN_FLIGHT = 2  # offloaded layers whose device -> host copies may still be running
+OFFLOAD_MIN_BYTES = 1 << 18  # smaller saved tensors (rstd, lse, lora_B input) stay on the GPU
 
 
-def _layers_to_recompute(config, n_layers, n_tokens):
-    """How many decoder layers keep only their input (and run their forward again in backward)
-    so that the activations all layers keep for backward stay under ACT_BUDGET_MIB.
+class _Group:
+    """The saved tensors of one offloaded layer."""
 
-    Bytes kept per token by one layer of this path: fp32 residual inputs of the two norms (2 x 4H),
-    LoRA dropout keep-mask + fp16 lora_A input (3H per adapted projection, q and v), SDPA's q,
-    repeated k / v and output (4 x 2H), the SwiGLU inputs gate and up (2 x 2I); a recomputed layer
-    keeps its fp32 input (4H). The peak of the run comes from the step with the most real tokens,
-    so short batches recompute nothing and long ones only what the budget needs."""
+    __slots__ = ("index", "gpu", "host", "done", "loaded", "ready", "waited")
+
+    def __init__(self, index):
+        self.index, self.gpu, self.host = index, [], None
+        self.done = self.loaded = self.ready = None
+        self.waited = False
+
+
+class Offload:
+    """Activation offloading for the packed decoder (our own code; the rules allow it, its time
+    counts). Inside `layer(i)` every tensor autograd saves for backward goes through
+    saved_tensors_hooks. In an offloaded layer the large ones are copied after the layer's forward
+    to pinned host memory on a side stream (which first waits for the compute stream), and the GPU
+    tensors are released once those copies are done (at most OFFLOAD_IN_FLIGHT layers behind, and
+    all of them before the lm_head). In backward the first unpack of layer i+1 (offloaded or not)
+    starts the host -> device copy of layer i on the side stream, so it overlaps layer i+1's
+    backward; layer i's backward makes the compute stream wait for that copy. The copies move
+    bytes only: the values autograd gets back are the ones it saved.
+
+    Memory safety: a forward copy reads a tensor the compute stream wrote before the side stream's
+    wait; the tensor is released only after the host saw the copy's event. A backward copy
+    writes into a tensor allocated on the compute stream, after the side stream waited for every
+    compute-stream use of that memory enqueued before; the compute stream waits for the copy
+    before reading it (or, if autograd never unpacks it, before it is freed at the end of
+    backward). Pinned host blocks are recycled by PyTorch's host allocator only after the copies
+    that use them are done.
+    """
+
+    def __init__(self, device, offloaded, skip):
+        self.cuda = device.type == "cuda"
+        self.stream = _side_stream(device) if self.cuda else None
+        self.offloaded = offloaded
+        self.skip = {id(t) for t in skip}
+        self.groups = {}
+        self.pending = []
+        self.callback = False
+
+    def layer(self, index):
+        group = _Group(index) if index in self.offloaded else None
+        if group is not None:
+            self.groups[index] = group
+
+        def pack(t):
+            if group is None or id(t) in self.skip or not t.is_contiguous() or \
+                    t.numel() * t.element_size() < OFFLOAD_MIN_BYTES or \
+                    isinstance(t, nn.Parameter) or t.device.type != ("cuda" if self.cuda else "cpu"):
+                return index, t
+            group.gpu.append(t)
+            return group, len(group.gpu) - 1
+
+        def unpack(packed):
+            owner, item = packed
+            if not self.callback:
+                self.callback = True
+                torch.autograd.Variable._execution_engine.queue_callback(self._release)
+            below = self.groups.get((owner if isinstance(owner, int) else owner.index) - 1)
+            if below is not None and below.loaded is None:
+                self._load(below)
+            if isinstance(owner, int):
+                return item
+            if owner.loaded is None:
+                self._load(owner)
+            if not owner.waited:
+                if self.cuda:
+                    torch.cuda.current_stream(owner.ready.device).wait_event(owner.ready)
+                owner.waited = True
+            t, owner.loaded[item] = owner.loaded[item], None
+            return t
+
+        return torch.autograd.graph.saved_tensors_hooks(pack, unpack), group
+
+    def copy_out(self, group):
+        """After the layer's forward: its saved tensors to host memory."""
+        if group is None:
+            return
+        if not group.gpu:
+            group.host = []
+            return
+        if not self.cuda:
+            group.host, group.gpu = [t.clone() for t in group.gpu], None
+            return
+        self.stream.wait_stream(torch.cuda.current_stream(self.stream.device))
+        with torch.cuda.stream(self.stream):
+            group.host = [torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+                          .copy_(t, non_blocking=True) for t in group.gpu]
+            group.done = torch.cuda.Event()
+            group.done.record(self.stream)
+        self.pending.append(group)
+        while len(self.pending) > OFFLOAD_IN_FLIGHT:
+            self._retire(self.pending.pop(0))
+
+    def finish_forward(self):
+        while self.pending:
+            self._retire(self.pending.pop(0))
+
+    @staticmethod
+    def _retire(group):
+        group.done.synchronize()  # host waits for the copy; then the GPU tensors can go
+        group.gpu = None
+
+    def _load(self, group):
+        if not self.cuda:
+            group.loaded, group.host = list(group.host), None
+            return
+        # allocated on the compute stream (its pool, its order); the side stream writes them only
+        # after every compute-stream use of that memory enqueued so far
+        group.loaded = [torch.empty(h.shape, dtype=h.dtype, device=self.stream.device)
+                        for h in group.host]
+        self.stream.wait_stream(torch.cuda.current_stream(self.stream.device))
+        with torch.cuda.stream(self.stream):
+            for t, h in zip(group.loaded, group.host):
+                t.copy_(h, non_blocking=True)
+            group.ready = torch.cuda.Event()
+            group.ready.record(self.stream)
+        group.host = None
+
+    def _release(self):
+        """End of backward: anything loaded but never unpacked is dropped after the compute
+        stream waited for its copy."""
+        for group in self.groups.values():
+            if group.loaded is not None and not group.waited and self.cuda:
+                torch.cuda.current_stream(group.ready.device).wait_event(group.ready)
+            group.loaded = group.host = group.gpu = None
+
+
+_STREAMS = {}
+
+
+def _side_stream(device):
+    key = str(device)
+    if key not in _STREAMS:
+        _STREAMS[key] = torch.cuda.Stream(device)
+    return _STREAMS[key]
+
+
+def _layer_bytes(config, row_attention):
+    """Bytes kept per token for backward by one decoder layer of this path: fp32 residual inputs
+    of the two norms (2 x 4H), LoRA dropout keep-mask + fp16 lora_A input (3H per adapted
+    projection, q and v), the SwiGLU inputs gate and up (2 x 2I), and attention's q and output
+    (2 x 2H) with k / v un-repeated (RowAttention, 2 x 2 x kv width) or repeated by SDPA (2 x 2H)."""
     h, i = config.hidden_size, config.intermediate_size
-    full, kept = 22 * h + 4 * i, 4 * h
+    if row_attention:
+        kv = config.num_key_value_heads * getattr(config, "head_dim", h // config.num_attention_heads)
+        return 18 * h + 4 * kv + 4 * i
+    return 22 * h + 4 * i
+
+
+def _layers_over_budget(config, n_layers, n_tokens, kept_per_token, row_attention=False):
+    """How many layers must not keep their activations on the GPU so that what all layers keep
+    for backward stays under ACT_BUDGET_MIB (a layer that does not keep them still keeps
+    `kept_per_token` bytes per token)."""
+    full = _layer_bytes(config, row_attention)
     excess = n_tokens * n_layers * full - ACT_BUDGET_MIB * 2**20
     if excess <= 0:
         return 0
-    return min(n_layers, -(-excess // (n_tokens * (full - kept))))
+    return min(n_layers, -(-excess // (n_tokens * (full - kept_per_token))))
+
+
+def _layers_to_recompute(config, n_layers, n_tokens, row_attention=False):
+    """How many decoder layers keep only their input (and run their forward again in backward)
+    so that the activations all layers keep for backward stay under ACT_BUDGET_MIB; a recomputed
+    layer keeps its fp32 input (4H). The peak of the run comes from the step with the most real
+    tokens, so short batches recompute nothing and long ones only what the budget needs."""
+    return _layers_over_budget(config, n_layers, n_tokens, 4 * config.hidden_size, row_attention)
+
+
+def _layers_to_offload(config, n_layers, n_tokens, row_attention=False):
+    """How many of the lowest decoder layers send their activations to host memory (they keep
+    almost nothing on the GPU) so that what all layers keep stays under ACT_BUDGET_MIB."""
+    return _layers_over_budget(config, n_layers, n_tokens, 0, row_attention)
 
 
 def _plan(model, input_ids, attention_mask, kwargs):
@@ -224,13 +453,28 @@ def packed_loss(model, input_ids, attention_mask, position_ids, labels, kwargs):
     ids = packing.gather(input_ids)
     hidden = inner.embed_tokens(ids)
     cos, sin = inner.rotary_emb(hidden[None], packing.gather(position_ids)[None])
-    recompute = _layers_to_recompute(inner.config, len(plans), packing.n)
+    row_attention = ROW_ATTENTION and hidden.is_cuda
+    offload = recompute = 0
+    if torch.is_grad_enabled():
+        if OFFLOAD and (hidden.is_cuda or OFFLOAD == "test"):
+            offload = _layers_to_offload(inner.config, len(plans), packing.n, row_attention)
+        else:
+            recompute = _layers_to_recompute(inner.config, len(plans), packing.n, row_attention)
+    mover = Offload(hidden.device, range(offload), (cos, sin)) if offload else None
     for i, (layer, kinds) in enumerate(zip(inner.layers, plans)):
-        if i < recompute and torch.is_grad_enabled():
+        if mover is not None and i <= offload:  # layer `offload` starts the first prefetch
+            hooks, group = mover.layer(i)
+            with hooks:
+                hidden = _layer(layer, hidden, cos, sin, kinds, packing)
+            mover.copy_out(group)
+        elif i < recompute:
             hidden = checkpoint(_layer, layer, hidden, cos, sin, kinds, packing,
                                 use_reentrant=False, preserve_rng_state=True)
         else:
             hidden = _layer(layer, hidden, cos, sin, kinds, packing)
+    if mover is not None:
+        mover.finish_forward()
+    packing.ones = None  # not needed past the decoder (recomputed layers draw it again)
     norm = inner.norm
     hidden = fused_add_rmsnorm(hidden, None, norm.weight, norm.variance_epsilon)[0]
 
