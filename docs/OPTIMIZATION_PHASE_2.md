@@ -146,3 +146,31 @@ the LoRA dropout masks (timing-dependent). Fixed in E16b (`0927915`): determinis
 
 Below a 1,600 MiB budget the peak no longer follows the layer activations (3,523 at 1,100): the
 extra recomputation only costs time. Candidate: `d757f72`.
+
+### Official protocol on `d757f72` (budget 1600 / head 512, before E17)
+
+`run_task.py --repeats 2`: base 76.78 / 81.11 s (median 78.94 s), ours 51.18 / 52.39 s (median
+51.78 s); peak 14,345 → 3,549 MiB; eval loss 2.0497 → 2.04964 (−0.003 %); **speedup x1.524,
+memory x4.042**; 64 steps 56.88 → 28.63 s. check_rules 1–9 PASS (own kernels 13.9 %, loss curve
+first step ≤ 0.03 %, mean 0.01 %), 10 run separately: 79 passed; GPU tests 34 passed.
+
+The memory snapshot of that commit put the allocator peak (3,110 MiB) at **setup**, not training:
+`storage.compact_tied_embedding` compared `w16.float()` with the fp32 weight, a full 891 MiB fp32
+copy next to the fp32 weight and its fp16 copy. E17 (`54bf977`) checks in 8,192-row blocks.
+
+### Session 4 (E17; base 90.72 s / 14,345 MiB / loop 56.65 s / eval 2.04962 — a slow session)
+
+| Commit | ACT_BUDGET_MIB | Wall s | Peak MiB | Loop s | Eval loss | Own share | Speed | Memory | Median step |
+|---|---|---|---|---|---|---|---|---|---|
+| `183112b` | none | 56.08 | 4,327 | 31.81 | 2.04964 | 15.6% | x1.618 | x3.315 | 0.447 |
+| `e71874e` | 1600 | 57.03 | 3,309 | 32.72 | 2.04965 | 15.9% | x1.591 | x4.335 | 0.436 |
+| `e3ece01` | 1100 | 58.88 | 2,903 | 34.40 | 2.04965 | 15.7% | x1.541 | x4.941 | 0.482 |
+| `b1cc796` | 700 | 62.75 | 2,371 | 38.51 | 2.04962 | 15.5% | x1.446 | x6.050 | 0.530 |
+
+GPU tests on E17: 34 passed. With the setup peak gone, the peak follows the activation budget.
+Allocator peak of `e3ece01` (2,382 MiB traced) is in training, in the fused head's forward: NF4
+weights 625, fp16 embedding 448, gate/up outputs of the kept layers 510, checkpoint inputs 174,
+logits chunk 156, LoRA inputs 92, repeat_kv 87, norms 87, ...
+
+Versions: A = `07de768` (validated baseline), B (best memory) = `b1cc796`, C (best combination)
+= `e3ece01`.
