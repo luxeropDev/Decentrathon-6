@@ -162,7 +162,7 @@ def our_step(model, batch):
 @pytest.mark.parametrize("packed,left,fused,budget,offload", [
     (False, False, False, None, False), (True, False, False, None, False),
     (True, False, True, None, False), (True, False, True, 0, False),
-    (True, False, True, 0, "test"), (True, True, True, None, False)],
+    (True, False, True, 0, True), (True, True, True, None, False)],
     ids=["padded", "packed-right", "packed-right-fused-head", "packed-recompute-all",
          "packed-offload-all", "packed-left"])
 def test_patched_step_matches_original(tmp_path, monkeypatch, packed, left, fused, budget,
@@ -205,6 +205,7 @@ def test_patched_step_matches_original(tmp_path, monkeypatch, packed, left, fuse
         if budget is not None:  # every decoder layer recomputed (or offloaded) in backward
             m.setattr(packed_module, "ACT_BUDGET_MIB", budget)
         m.setattr(packed_module, "OFFLOAD", offload)
+        m.setattr(packed_module, "OFFLOAD_CPU", True)  # also on the CPU (Triton interpreter)
         m.setattr(packed_module, "OFFLOAD_MIN_BYTES", 0)  # the tiny model's tensors too
         moved = []
         real_copy_out = packed_module.Offload.copy_out

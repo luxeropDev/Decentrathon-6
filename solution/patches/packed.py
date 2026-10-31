@@ -218,15 +218,16 @@ ROW_ATTENTION = True  # RowAttention on CUDA (un-repeated k / v kept for backwar
 OFFLOAD = True  # over the budget, offload the lowest layers' activations to pinned host memory
 OFFLOAD_IN_FLIGHT = 2  # offloaded layers whose device -> host copies may still be running
 OFFLOAD_MIN_BYTES = 1 << 18  # smaller saved tensors (rstd, lse, lora_B input) stay on the GPU
+OFFLOAD_CPU = False  # offload on CPU tensors too (host copies are clones): exercises the wiring
 
 
 class _Group:
     """The saved tensors of one offloaded layer."""
 
-    __slots__ = ("index", "gpu", "host", "done", "loaded", "ready", "waited")
+    __slots__ = ("index", "gpu", "versions", "host", "done", "loaded", "ready", "waited")
 
     def __init__(self, index):
-        self.index, self.gpu, self.host = index, [], None
+        self.index, self.gpu, self.versions, self.host = index, [], [], None
         self.done = self.loaded = self.ready = None
         self.waited = False
 
@@ -236,8 +237,8 @@ class Offload:
     counts). Inside `layer(i)` every tensor autograd saves for backward goes through
     saved_tensors_hooks. In an offloaded layer the large ones are copied after the layer's forward
     to pinned host memory on a side stream (which first waits for the compute stream), and the GPU
-    tensors are released once those copies are done (at most OFFLOAD_IN_FLIGHT layers behind, and
-    all of them before the lm_head). In backward the first unpack of layer i+1 (offloaded or not)
+    tensors are released once those copies are done (at most OFFLOAD_IN_FLIGHT layers behind, all
+    of them by the end of the second layer above the offloaded ones, see `retire`). In backward the first unpack of layer i+1 (offloaded or not)
     starts the host -> device copy of layer i on the side stream, so it overlaps layer i+1's
     backward; layer i's backward makes the compute stream wait for that copy. The copies move
     bytes only: the values autograd gets back are the ones it saved.
@@ -248,7 +249,8 @@ class Offload:
     compute-stream use of that memory enqueued before; the compute stream waits for the copy
     before reading it (or, if autograd never unpacks it, before it is freed at the end of
     backward). Pinned host blocks are recycled by PyTorch's host allocator only after the copies
-    that use them are done.
+    that use them are done. Saved-tensor hooks bypass autograd's in-place check, so an offloaded
+    tensor's version counter is compared at pack time and at copy time.
     """
 
     def __init__(self, device, offloaded, skip):
@@ -271,6 +273,7 @@ class Offload:
                     isinstance(t, nn.Parameter) or t.device.type != ("cuda" if self.cuda else "cpu"):
                 return index, t
             group.gpu.append(t)
+            group.versions.append(t._version)
             return group, len(group.gpu) - 1
 
         def unpack(packed):
@@ -278,13 +281,13 @@ class Offload:
             if not self.callback:
                 self.callback = True
                 torch.autograd.Variable._execution_engine.queue_callback(self._release)
+            if not isinstance(owner, int) and owner.loaded is None:
+                self._load(owner)  # (not prefetched: the top offloaded layer when all are)
             below = self.groups.get((owner if isinstance(owner, int) else owner.index) - 1)
             if below is not None and below.loaded is None:
                 self._load(below)
             if isinstance(owner, int):
                 return item
-            if owner.loaded is None:
-                self._load(owner)
             if not owner.waited:
                 if self.cuda:
                     torch.cuda.current_stream(owner.ready.device).wait_event(owner.ready)
@@ -297,7 +300,11 @@ class Offload:
     def copy_out(self, group):
         """After the layer's forward: its saved tensors to host memory."""
         if group is None:
+            self.retire(force=False)
             return
+        for t, version in zip(group.gpu, group.versions):
+            if t._version != version:
+                raise RuntimeError("a tensor saved for backward was modified in place")
         if not group.gpu:
             group.host = []
             return
@@ -314,9 +321,13 @@ class Offload:
         while len(self.pending) > OFFLOAD_IN_FLIGHT:
             self._retire(self.pending.pop(0))
 
-    def finish_forward(self):
-        while self.pending:
+    def retire(self, force=True):
+        """Release the GPU tensors of the offloaded layers whose copies are done (all of them,
+        waiting for the copies, when `force`)."""
+        while self.pending and (force or self.pending[0].done.query()):
             self._retire(self.pending.pop(0))
+
+    finish_forward = retire
 
     @staticmethod
     def _retire(group):
@@ -324,6 +335,8 @@ class Offload:
         group.gpu = None
 
     def _load(self, group):
+        if group.host is None:
+            raise RuntimeError("Offload supports one backward per forward")
         if not self.cuda:
             group.loaded, group.host = list(group.host), None
             return
@@ -456,7 +469,7 @@ def packed_loss(model, input_ids, attention_mask, position_ids, labels, kwargs):
     row_attention = ROW_ATTENTION and hidden.is_cuda
     offload = recompute = 0
     if torch.is_grad_enabled():
-        if OFFLOAD and (hidden.is_cuda or OFFLOAD == "test"):
+        if OFFLOAD and (hidden.is_cuda or OFFLOAD_CPU):
             offload = _layers_to_offload(inner.config, len(plans), packing.n, row_attention)
         else:
             recompute = _layers_to_recompute(inner.config, len(plans), packing.n, row_attention)
@@ -467,6 +480,9 @@ def packed_loss(model, input_ids, attention_mask, position_ids, labels, kwargs):
             with hooks:
                 hidden = _layer(layer, hidden, cos, sin, kinds, packing)
             mover.copy_out(group)
+        elif mover is not None and i == offload + 1:
+            hidden = _layer(layer, hidden, cos, sin, kinds, packing)
+            mover.retire()  # (enqueued first, so the GPU has work while the host waits)
         elif i < recompute:
             hidden = checkpoint(_layer, layer, hidden, cos, sin, kinds, packing,
                                 use_reentrant=False, preserve_rng_state=True)
