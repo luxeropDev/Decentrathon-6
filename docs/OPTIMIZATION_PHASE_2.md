@@ -182,3 +182,15 @@ Versions: A = `07de768` (validated baseline), B (best memory) = `b1cc796`, C (be
 2.04965 → 2.04965 (+0.000 %); **speedup x1.436, memory x4.941**; 64 steps 61.14 → 34.55 s.
 `check_rules.py`: ALL 10 PASS — own kernels 12.4 % (lowest of 2 runs), loss curve first step ≤ 0.03 %
 and mean 0.01 %, time x0.696 / memory x0.202 of the base, 79 Soup tests passed. GPU tests: 34 passed.
+
+### Session 5 (base 77.98 s / 14,345 MiB / loop 55.32 s / eval 2.04964)
+
+| Commit | Change | Wall s | Peak MiB | Eval loss | Speed | Memory | Median step |
+|---|---|---|---|---|---|---|---|
+| `e3ece01` | C (E17, 1100 / 512) | 58.43 | 2,903 | 2.04965 | x1.335 | x4.941 | 0.488 |
+| `e10898b` | + E18 empty_cache after the embedding cast | 58.38 | 2,943 | 2.04966 | x1.336 | x4.874 | 0.491 |
+| `56dfc33` | + E18, HEAD_ROWS 256 | 58.88 | 2,763 | 2.04965 | x1.324 | x5.192 | 0.501 |
+| `82e0048` | + E18, budget 700 | 62.55 | 2,351 | 2.04966 | x1.247 | x6.102 | 0.536 |
+
+E18 does not lower the peak (dropped). At budget 1100 the peak sits in the fused head: a 256-row
+chunk takes 180 MiB off it for +0.45 s.
