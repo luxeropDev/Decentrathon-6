@@ -215,7 +215,7 @@ def _layer(layer, hidden, cos, sin, kinds, packing):
 
 ACT_BUDGET_MIB = 1100  # activations kept for backward by the decoder layers, at most
 ROW_ATTENTION = True  # RowAttention on CUDA (un-repeated k / v kept for backward)
-OFFLOAD = True  # over the budget, offload the lowest layers' activations to pinned host memory
+OFFLOAD = False  # over the budget, offload the lowest layers' activations to pinned host memory
 OFFLOAD_IN_FLIGHT = 2  # offloaded layers whose device -> host copies may still be running
 OFFLOAD_MIN_BYTES = 1 << 18  # smaller saved tensors (rstd, lse, lora_B input) stay on the GPU
 
