@@ -123,7 +123,7 @@ class FusedCausalLMCrossEntropy(torch.autograd.Function):
         return grad.view(ctx.shape), None, None, None, None
 
 
-HEAD_ROWS = 512  # tokens per lm_head chunk: 256 x 151,936 fp16 logits = 78 MB at a time
+HEAD_ROWS = 128  # tokens per lm_head chunk: 256 x 151,936 fp16 logits = 78 MB at a time
 
 
 class FusedHeadCrossEntropy(torch.autograd.Function):
